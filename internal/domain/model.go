@@ -7,11 +7,11 @@ import (
 )
 
 type Capabilities struct {
-	LoadSession bool
-	List        bool
-	Resume      bool
-	Close       bool
-	Delete      bool
+	LoadSession bool `json:"loadSession"`
+	List        bool `json:"list"`
+	Resume      bool `json:"resume"`
+	Close       bool `json:"close"`
+	Delete      bool `json:"delete"`
 }
 
 type Workspace struct {
@@ -137,18 +137,24 @@ func (r Runtime) Args() []string             { return append([]string(nil), r.ar
 func (r Runtime) Status() RuntimeStatus      { return r.status }
 func (r Runtime) Generation() uint64         { return r.generation }
 func (r Runtime) Capabilities() Capabilities { return r.capabilities }
+func (r Runtime) CreatedAt() time.Time       { return r.createdAt }
+func (r Runtime) UpdatedAt() time.Time       { return r.updatedAt }
 func (s Session) ID() SessionID              { return s.id }
 func (s Session) WorkspaceID() WorkspaceID   { return s.workspaceID }
 func (s Session) RuntimeID() RuntimeID       { return s.runtimeID }
 func (s Session) ACPSessionID() ACPSessionID { return s.acpSessionID }
 func (s Session) Status() SessionStatus      { return s.status }
 func (s Session) Revision() uint64           { return s.revision }
+func (s Session) CreatedAt() time.Time       { return s.createdAt }
+func (s Session) UpdatedAt() time.Time       { return s.updatedAt }
 func (c Command) ID() CommandID              { return c.id }
 func (c Command) SessionID() SessionID       { return c.sessionID }
 func (c Command) Kind() CommandKind          { return c.kind }
 func (c Command) Status() CommandStatus      { return c.status }
 func (c Command) IdempotencyKey() string     { return c.idempotencyKey }
 func (c Command) RequestHash() string        { return c.requestHash }
+func (c Command) CreatedAt() time.Time       { return c.createdAt }
+func (c Command) UpdatedAt() time.Time       { return c.updatedAt }
 
 func (w Workspace) WithRootPath(rootPath string, updatedAt time.Time) (Workspace, error) {
 	return NewWorkspace(w.id, rootPath, w.createdAt, updatedAt)
@@ -169,6 +175,15 @@ func (r Runtime) WithCapabilities(capabilities Capabilities, updatedAt time.Time
 		return Runtime{}, err
 	}
 	updated.capabilities = capabilities
+	return updated, nil
+}
+
+func (r Runtime) WithGeneration(generation uint64, updatedAt time.Time) (Runtime, error) {
+	updated, err := NewRuntime(r.id, r.command, r.args, r.status, generation, r.createdAt, updatedAt)
+	if err != nil {
+		return Runtime{}, err
+	}
+	updated.capabilities = r.capabilities
 	return updated, nil
 }
 
