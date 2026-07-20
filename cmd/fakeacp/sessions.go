@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -15,7 +16,7 @@ func (s *server) newSession(request request) {
 	}
 	s.mu.Lock()
 	s.nextID++
-	id := fmt.Sprintf("fake-%d", s.nextID)
+	id := fmt.Sprintf("fake-%d-%d", os.Getpid(), s.nextID)
 	s.sessions[id] = &fakeSession{id: id, cwd: params.CWD}
 	s.mu.Unlock()
 	s.respond(request.ID, map[string]string{"sessionId": id})

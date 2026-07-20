@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -20,7 +21,7 @@ func TestServerCreatesAndDeletesSession(t *testing.T) {
 	decodeLast(t, output.Bytes(), &created)
 	result := created["result"].(map[string]any)
 	sessionID := result["sessionId"].(string)
-	if sessionID != "fake-1" {
+	if !strings.HasSuffix(sessionID, "-1") {
 		t.Fatalf("session ID = %q", sessionID)
 	}
 
@@ -29,7 +30,7 @@ func TestServerCreatesAndDeletesSession(t *testing.T) {
 		JSONRPC: "2.0",
 		ID:      json.RawMessage(`2`),
 		Method:  "session/delete",
-		Params:  json.RawMessage(`{"sessionId":"fake-1"}`),
+		Params:  json.RawMessage(`{"sessionId":"` + sessionID + `"}`),
 	})
 	output.Reset()
 	server.handle(request{JSONRPC: "2.0", ID: json.RawMessage(`3`), Method: "session/list", Params: json.RawMessage(`{}`)})
