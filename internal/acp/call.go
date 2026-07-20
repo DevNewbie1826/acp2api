@@ -1,0 +1,68 @@
+package acp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"sync"
+)
+
+type RequestCall struct {
+	client  *Client
+	id      string
+	method  string
+	pending <-chan response
+	once    sync.Once
+}
+
+func (c *Client) Request(ctx context.Context, method string, params any, destination any) error {
+	call, err := c.StartRequest(method, params)
+	if err != nil {
+		return err
+	}
+	return call.Await(ctx, destination)
+}
+
+func (c *Client) StartRequest(method string, params any) (*RequestCall, error) {
+	id := strconv.FormatUint(c.nextID.Add(1), 10)
+	pending := make(chan response, 1)
+	if err := c.register(id, pending); err != nil {
+		return nil, err
+	}
+	payload, err := marshalParams(params)
+	if err != nil {
+		c.remove(id)
+		return nil, err
+	}
+	if err := c.write(envelope{JSONRPC: "2.0", ID: json.RawMessage(strconv.Quote(id)), Method: method, Params: payload}); err != nil {
+		c.remove(id)
+		return nil, err
+	}
+	return &RequestCall{client: c, id: id, method: method, pending: pending}, nil
+}
+
+func (call *RequestCall) Await(ctx context.Context, destination any) error {
+	defer call.remove()
+	select {
+	case result := <-call.pending:
+		if result.err != nil {
+			return result.err
+		}
+		if destination == nil || len(result.result) == 0 || string(result.result) == "null" {
+			return nil
+		}
+		if err := json.Unmarshal(result.result, destination); err != nil {
+			return fmt.Errorf("%w: decode %s result: %v", ErrMalformed, call.method, err)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-call.client.done:
+		return call.client.err()
+	}
+}
+
+func (call *RequestCall) remove() {
+	call.once.Do(func() { call.client.remove(call.id) })
+}

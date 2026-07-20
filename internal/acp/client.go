@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"sync"
 	"sync/atomic"
 )
@@ -32,6 +31,8 @@ type Client struct {
 	pendingMu     sync.Mutex
 	pending       map[string]chan response
 	notifications chan Notification
+	handlerMu     sync.RWMutex
+	handler       func(Notification)
 	done          chan struct{}
 	closeOnce     sync.Once
 	terminalMu    sync.RWMutex
@@ -55,42 +56,14 @@ func (c *Client) Notifications() <-chan Notification {
 	return c.notifications
 }
 
-func (c *Client) Done() <-chan struct{} {
-	return c.done
+func (c *Client) SetNotificationHandler(handler func(Notification)) {
+	c.handlerMu.Lock()
+	c.handler = handler
+	c.handlerMu.Unlock()
 }
 
-func (c *Client) Request(ctx context.Context, method string, params any, destination any) error {
-	id := strconv.FormatUint(c.nextID.Add(1), 10)
-	pending := make(chan response, 1)
-	if err := c.register(id, pending); err != nil {
-		return err
-	}
-	defer c.remove(id)
-
-	payload, err := marshalParams(params)
-	if err != nil {
-		return err
-	}
-	if err := c.write(envelope{JSONRPC: "2.0", ID: json.RawMessage(strconv.Quote(id)), Method: method, Params: payload}); err != nil {
-		return err
-	}
-	select {
-	case result := <-pending:
-		if result.err != nil {
-			return result.err
-		}
-		if destination == nil || len(result.result) == 0 || string(result.result) == "null" {
-			return nil
-		}
-		if err := json.Unmarshal(result.result, destination); err != nil {
-			return fmt.Errorf("%w: decode %s result: %v", ErrMalformed, method, err)
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.done:
-		return c.err()
-	}
+func (c *Client) Done() <-chan struct{} {
+	return c.done
 }
 
 func (c *Client) Notify(ctx context.Context, method string, params any) error {
@@ -171,6 +144,13 @@ func (c *Client) readLoop() {
 			return
 		}
 		if message.Method != "" {
+			c.handlerMu.RLock()
+			handler := c.handler
+			c.handlerMu.RUnlock()
+			if handler != nil {
+				handler(Notification{Method: message.Method, Params: message.Params})
+				continue
+			}
 			select {
 			case c.notifications <- Notification{Method: message.Method, Params: message.Params}:
 			case <-c.done:
