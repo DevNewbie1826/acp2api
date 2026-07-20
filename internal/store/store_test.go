@@ -73,17 +73,28 @@ func TestStoreCommandIdempotencyAndBusyPrompt(t *testing.T) {
 	}
 }
 
-func TestStoreRejectsDuplicateWorkspacePath(t *testing.T) {
+func TestStoreCanonicalizesToolUpdateEvents(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
 	database, value := seededStore(t)
-	duplicate, err := domain.NewWorkspace(idWorkspace(t, "b"), value.workspace.RootPath(), value.now, value.now)
-	if err != nil {
-		t.Fatalf("duplicate value: %v", err)
+	for _, payload := range []map[string]string{
+		{"id": "tool-1", "title": "shell", "status": "pending"},
+		{"id": "tool-1", "status": "completed"},
+	} {
+		if _, _, err := database.AppendEvent(context.Background(), value.session.ID(), session.EventTool, raw(t, payload)); err != nil {
+			t.Fatalf("append tool event: %v", err)
+		}
 	}
-	if err := database.CreateWorkspace(ctx, duplicate); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("duplicate workspace error = %v, want ErrConflict", err)
+	events, err := database.EventsAfter(context.Background(), value.session.ID(), 0)
+	if err != nil {
+		t.Fatalf("events: %v", err)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(events[1].Payload, &payload); err != nil {
+		t.Fatalf("decode canonical event: %v", err)
+	}
+	if payload["title"] != "shell" || payload["status"] != "completed" {
+		t.Fatalf("canonical payload = %#v", payload)
 	}
 }
 

@@ -32,6 +32,10 @@ func (s *Store) AppendEvent(ctx context.Context, id domain.SessionID, eventType 
 	if err != nil {
 		return session.Event{}, session.Projection{}, err
 	}
+	event, err = canonicalEvent(event, next)
+	if err != nil {
+		return session.Event{}, session.Projection{}, err
+	}
 	encoded, err := json.Marshal(next)
 	if err != nil {
 		return session.Event{}, session.Projection{}, fmt.Errorf("encode next projection: %w", err)
@@ -56,6 +60,28 @@ UPDATE session_projection SET projection_json = ?, updated_at = ? WHERE session_
 		return session.Event{}, session.Projection{}, fmt.Errorf("commit event append: %w", err)
 	}
 	return event, next, nil
+}
+
+func canonicalEvent(event session.Event, projection session.Projection) (session.Event, error) {
+	if event.Type != session.EventTool {
+		return event, nil
+	}
+	var payload struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		return session.Event{}, fmt.Errorf("decode tool event for canonicalization: %w", err)
+	}
+	tool, ok := projection.Tools[payload.ID]
+	if !ok {
+		return session.Event{}, fmt.Errorf("%w: canonical tool %q missing", domain.ErrConflict, payload.ID)
+	}
+	encoded, err := json.Marshal(tool)
+	if err != nil {
+		return session.Event{}, fmt.Errorf("encode canonical tool event: %w", err)
+	}
+	event.Payload = encoded
+	return event, nil
 }
 
 func (s *Store) EventsAfter(ctx context.Context, id domain.SessionID, revision uint64) ([]session.Event, error) {

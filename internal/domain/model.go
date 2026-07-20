@@ -133,7 +133,7 @@ func (w Workspace) CreatedAt() time.Time     { return w.createdAt }
 func (w Workspace) UpdatedAt() time.Time     { return w.updatedAt }
 func (r Runtime) ID() RuntimeID              { return r.id }
 func (r Runtime) Command() string            { return r.command }
-func (r Runtime) Args() []string             { return append([]string(nil), r.args...) }
+func (r Runtime) Args() []string             { return append([]string{}, r.args...) }
 func (r Runtime) Status() RuntimeStatus      { return r.status }
 func (r Runtime) Generation() uint64         { return r.generation }
 func (r Runtime) Capabilities() Capabilities { return r.capabilities }

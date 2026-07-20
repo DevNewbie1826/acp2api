@@ -63,7 +63,7 @@ type statusPayload struct {
 }
 
 func EmptyProjection() Projection {
-	return Projection{Status: "creating", Tools: map[string]Tool{}}
+	return Projection{Status: "creating", Messages: []Message{}, Tools: map[string]Tool{}}
 }
 
 func Apply(current Projection, event Event) (Projection, error) {
@@ -106,6 +106,9 @@ func Apply(current Projection, event Event) (Projection, error) {
 		}
 		if payload.ID == "" || payload.Status == "" {
 			return Projection{}, fmt.Errorf("%w: tool id and status are required", domain.ErrConflict)
+		}
+		if existing, ok := current.Tools[payload.ID]; ok && payload.Title == "" {
+			payload.Title = existing.Title
 		}
 		current.Tools[payload.ID] = Tool(payload)
 	case EventTurn:
