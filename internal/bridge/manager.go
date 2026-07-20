@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -26,14 +27,20 @@ type Manager struct {
 	mu       sync.RWMutex
 	runtimes map[domain.RuntimeID]*liveRuntime
 
-	recoveryMu sync.RWMutex
-	recovering map[domain.SessionID]struct{}
+	lifecycleMu  sync.Mutex
+	recoveryMu   sync.RWMutex
+	recovering   map[domain.SessionID]struct{}
+	pendingMu    sync.Mutex
+	pending      map[domain.RuntimeID]map[domain.ACPSessionID][]json.RawMessage
+	pendingBytes map[domain.RuntimeID]int
+	pendingTotal int
 }
 
 type liveRuntime struct {
-	value   domain.Runtime
-	command *exec.Cmd
-	client  *acp.Client
+	value    domain.Runtime
+	command  *exec.Cmd
+	client   *acp.Client
+	stopOnce sync.Once
 }
 
 func NewManager(database *store.Store, source Clock, logger *slog.Logger) *Manager {
@@ -41,12 +48,14 @@ func NewManager(database *store.Store, source Clock, logger *slog.Logger) *Manag
 		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
 	return &Manager{
-		store:      database,
-		clock:      source,
-		logger:     logger,
-		hub:        NewHub(),
-		runtimes:   make(map[domain.RuntimeID]*liveRuntime),
-		recovering: make(map[domain.SessionID]struct{}),
+		store:        database,
+		clock:        source,
+		logger:       logger,
+		hub:          NewHub(),
+		runtimes:     make(map[domain.RuntimeID]*liveRuntime),
+		recovering:   make(map[domain.SessionID]struct{}),
+		pending:      make(map[domain.RuntimeID]map[domain.ACPSessionID][]json.RawMessage),
+		pendingBytes: make(map[domain.RuntimeID]int),
 	}
 }
 
@@ -55,6 +64,9 @@ func (m *Manager) Hub() *Hub {
 }
 
 func (m *Manager) CreateRuntime(ctx context.Context, input CreateRuntime) (domain.Runtime, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	id, err := domain.NewRuntimeID()
 	if err != nil {
 		return domain.Runtime{}, fmt.Errorf("create runtime ID: %w", err)
@@ -78,60 +90,9 @@ func (m *Manager) CreateRuntime(ctx context.Context, input CreateRuntime) (domai
 	return started.value, nil
 }
 
-func (m *Manager) RestartRuntime(ctx context.Context, id domain.RuntimeID) (domain.Runtime, error) {
-	m.mu.RLock()
-	current := m.runtimes[id]
-	m.mu.RUnlock()
-	if current == nil {
-		return domain.Runtime{}, fmt.Errorf("%w: runtime %s is not live", domain.ErrNotFound, id)
-	}
-
-	restarting, err := current.value.WithStatus(domain.RuntimeStatusRestarting, m.clock.Now())
-	if err != nil {
-		return domain.Runtime{}, err
-	}
-	if err := m.store.UpdateRuntime(ctx, restarting); err != nil {
-		return domain.Runtime{}, err
-	}
-	m.replaceRuntime(id, &liveRuntime{value: restarting})
-	m.stopRuntime(current)
-
-	next, err := restarting.WithGeneration(restarting.Generation()+1, m.clock.Now())
-	if err != nil {
-		return domain.Runtime{}, err
-	}
-	started, err := m.startRuntime(ctx, next)
-	if err != nil {
-		failed, updateErr := next.WithStatus(domain.RuntimeStatusFailed, m.clock.Now())
-		if updateErr == nil {
-			_ = m.store.UpdateRuntime(ctx, failed)
-		}
-		return domain.Runtime{}, err
-	}
-	m.recoverRuntimeSessions(ctx, started)
-	return started.value, nil
-}
-
-func (m *Manager) DeleteRuntime(ctx context.Context, id domain.RuntimeID) error {
-	sessions, err := m.store.ListSessions(ctx, store.SessionFilter{RuntimeID: &id})
-	if err != nil {
-		return err
-	}
-	if len(sessions) > 0 {
-		return fmt.Errorf("%w: runtime has active sessions", domain.ErrConflict)
-	}
-	m.mu.RLock()
-	current := m.runtimes[id]
-	m.mu.RUnlock()
-	if current != nil {
-		m.stopRuntime(current)
-		m.removeRuntime(id, current)
-	}
-	return m.store.DeleteRuntime(ctx, id)
-}
-
 func (m *Manager) startRuntime(ctx context.Context, value domain.Runtime) (*liveRuntime, error) {
 	command := exec.Command(value.Command(), value.Args()...)
+	configureProcessGroup(command)
 	input, err := command.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("runtime stdin: %w", err)
@@ -146,6 +107,13 @@ func (m *Manager) startRuntime(ctx context.Context, value domain.Runtime) (*live
 	}
 
 	client := acp.NewClient(output, input)
+	runtime := &liveRuntime{value: value, command: command, client: client}
+	started := false
+	defer func() {
+		if !started {
+			m.stopRuntime(runtime)
+		}
+	}()
 	initializing, cancel := context.WithTimeout(ctx, initializeTimeout)
 	defer cancel()
 	var initialized acp.InitializeResult
@@ -154,9 +122,6 @@ func (m *Manager) startRuntime(ctx context.Context, value domain.Runtime) (*live
 		ClientInfo:      acp.ClientInfo{Name: "acp2api", Version: "v1"},
 	}, &initialized)
 	if err != nil {
-		_ = client.Close()
-		_ = command.Process.Kill()
-		_ = command.Wait()
 		return nil, fmt.Errorf("initialize runtime: %w", err)
 	}
 
@@ -178,33 +143,41 @@ func (m *Manager) startRuntime(ctx context.Context, value domain.Runtime) (*live
 	if err := m.store.UpdateRuntime(ctx, ready); err != nil {
 		return nil, err
 	}
-	runtime := &liveRuntime{value: ready, command: command, client: client}
+	runtime.value = ready
 	client.SetNotificationHandler(func(notification acp.Notification) {
 		m.recordACPUpdate(runtime, notification)
 	})
 	m.replaceRuntime(ready.ID(), runtime)
 	go m.watchRuntime(runtime)
+	started = true
 	return runtime, nil
 }
 
 func (m *Manager) stopRuntime(runtime *liveRuntime) {
-	if runtime.client != nil {
-		_ = runtime.client.Close()
-	}
-	if runtime.command != nil && runtime.command.Process != nil {
-		_ = runtime.command.Process.Kill()
-		_ = runtime.command.Wait()
-	}
+	runtime.stopOnce.Do(func() {
+		m.clearPendingUpdates(runtime.value.ID())
+		if runtime.client != nil {
+			_ = runtime.client.Close()
+		}
+		if runtime.command != nil && runtime.command.Process != nil {
+			terminateProcessGroup(runtime.command)
+			_ = runtime.command.Wait()
+		}
+	})
 }
 
 func (m *Manager) watchRuntime(runtime *liveRuntime) {
 	<-runtime.client.Done()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.RLock()
 	current := m.runtimes[runtime.value.ID()]
 	m.mu.RUnlock()
 	if current != runtime {
 		return
 	}
+	m.stopRuntime(runtime)
 	stopped, err := runtime.value.WithStatus(domain.RuntimeStatusStopped, m.clock.Now())
 	if err != nil {
 		return
@@ -233,11 +206,14 @@ func (m *Manager) liveRuntime(id domain.RuntimeID) (*liveRuntime, error) {
 	m.mu.RLock()
 	runtime := m.runtimes[id]
 	m.mu.RUnlock()
-	if runtime == nil || runtime.client == nil {
+	if runtime == nil {
 		return nil, fmt.Errorf("%w: runtime %s", domain.ErrNotFound, id)
 	}
 	if runtime.value.Status() != domain.RuntimeStatusReady {
 		return nil, fmt.Errorf("%w: runtime %s is %s", domain.ErrConflict, id, runtime.value.Status())
+	}
+	if runtime.client == nil {
+		return nil, fmt.Errorf("%w: runtime %s", domain.ErrNotFound, id)
 	}
 	return runtime, nil
 }

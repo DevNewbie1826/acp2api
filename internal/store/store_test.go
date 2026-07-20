@@ -33,9 +33,9 @@ func TestStorePersistsOrderedEventsAndTombstones(t *testing.T) {
 		t.Fatalf("event/projection = %#v / %#v", event, projection)
 	}
 
-	events, err := database.EventsAfter(ctx, value.session.ID(), 0)
-	if err != nil || len(events) != 1 || events[0].Revision != 1 {
-		t.Fatalf("events = %#v, err = %v", events, err)
+	events, truncated, err := database.EventsAfter(ctx, value.session.ID(), 0)
+	if err != nil || truncated || len(events) != 1 || events[0].Revision != 1 {
+		t.Fatalf("events = %#v, truncated = %t, err = %v", events, truncated, err)
 	}
 	if _, err := database.TombstoneSession(ctx, value.session.ID(), nil); err != nil {
 		t.Fatalf("tombstone: %v", err)
@@ -85,9 +85,12 @@ func TestStoreCanonicalizesToolUpdateEvents(t *testing.T) {
 			t.Fatalf("append tool event: %v", err)
 		}
 	}
-	events, err := database.EventsAfter(context.Background(), value.session.ID(), 0)
+	events, truncated, err := database.EventsAfter(context.Background(), value.session.ID(), 0)
 	if err != nil {
 		t.Fatalf("events: %v", err)
+	}
+	if truncated {
+		t.Fatal("unexpected replay truncation")
 	}
 	var payload map[string]string
 	if err := json.Unmarshal(events[1].Payload, &payload); err != nil {
@@ -129,9 +132,12 @@ func TestStoreSerializesConcurrentEventAppends(t *testing.T) {
 			t.Fatalf("concurrent append: %v", err)
 		}
 	}
-	events, err := database.EventsAfter(context.Background(), value.session.ID(), 0)
+	events, truncated, err := database.EventsAfter(context.Background(), value.session.ID(), 0)
 	if err != nil {
 		t.Fatalf("events: %v", err)
+	}
+	if truncated {
+		t.Fatal("unexpected replay truncation")
 	}
 	if len(events) != appenders {
 		t.Fatalf("event count = %d, want %d", len(events), appenders)

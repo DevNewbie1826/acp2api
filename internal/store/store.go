@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -92,6 +94,9 @@ func Open(ctx context.Context, path string, source clock.Clock) (*Store, error) 
 	if source == nil {
 		return nil, errors.New("store clock is required")
 	}
+	if err := validateDatabasePath(path); err != nil {
+		return nil, err
+	}
 	database, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite: %w", err)
@@ -108,7 +113,43 @@ func Open(ctx context.Context, path string, source clock.Clock) (*Store, error) 
 		_ = database.Close()
 		return nil, err
 	}
+	if err := restrictDatabasePermissions(path); err != nil {
+		_ = database.Close()
+		return nil, err
+	}
 	return store, nil
+}
+
+func validateDatabasePath(path string) error {
+	if path == ":memory:" {
+		return nil
+	}
+	if strings.HasPrefix(path, "file:") {
+		return errors.New("SQLite URI paths are not supported")
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect SQLite path: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("SQLite path must not be a symlink")
+	}
+	return nil
+}
+
+func restrictDatabasePermissions(path string) error {
+	if path == ":memory:" {
+		return nil
+	}
+	for _, candidate := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(candidate, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("restrict SQLite permissions for %s: %w", candidate, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {

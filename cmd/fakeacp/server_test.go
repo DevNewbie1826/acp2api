@@ -53,6 +53,45 @@ func TestServerRejectsUnknownMethod(t *testing.T) {
 	}
 }
 
+func TestServerRejectsSessionWithoutCWD(t *testing.T) {
+	var output bytes.Buffer
+	server := newServer(&output)
+	server.handle(request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  "session/new",
+		Params:  json.RawMessage(`{}`),
+	})
+	var response map[string]any
+	decodeLast(t, output.Bytes(), &response)
+	errorBody := response["error"].(map[string]any)
+	if errorBody["code"] != float64(-32602) {
+		t.Fatalf("error = %#v", errorBody)
+	}
+}
+
+func TestServerRestoresUnknownSessionOnLoad(t *testing.T) {
+	var output bytes.Buffer
+	server := newServer(&output)
+	server.handle(request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  "session/load",
+		Params:  json.RawMessage(`{"sessionId":"persisted-session","cwd":"/work"}`),
+	})
+	var loaded map[string]any
+	decodeLast(t, output.Bytes(), &loaded)
+	if loaded["error"] != nil {
+		t.Fatalf("load response = %#v", loaded)
+	}
+	server.mu.Lock()
+	restored := server.sessions["persisted-session"]
+	server.mu.Unlock()
+	if restored == nil || restored.cwd != "/work" {
+		t.Fatalf("restored session = %#v", restored)
+	}
+}
+
 func decodeLast(t *testing.T, raw []byte, destination *map[string]any) {
 	t.Helper()
 	decoder := json.NewDecoder(bytes.NewReader(raw))

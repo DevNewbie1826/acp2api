@@ -51,7 +51,10 @@ func TestPromptAPIStreamsDurableEvents(t *testing.T) {
 		t.Fatalf("parse session ID: %v", err)
 	}
 
-	events, unsubscribe := manager.Subscribe(sessionID)
+	events, unsubscribe, err := manager.Subscribe(sessionID)
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
 	defer unsubscribe()
 	prompt := postJSON(t, server.URL+"/v1/sessions/"+sessionID.String()+"/prompts", map[string]any{"text": "integration hello"}, "request-1")
 	if prompt["commandId"] == "" {

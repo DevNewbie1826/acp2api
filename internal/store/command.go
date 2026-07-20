@@ -127,6 +127,57 @@ FROM commands WHERE session_id = ? AND idempotency_key = ?`, sessionID.String(),
 	return scanCommand(row)
 }
 
+func (s *Store) MarkUnfinishedCommandsRecoveryRequired(ctx context.Context) (int64, error) {
+	now := unixMillis(s.now())
+	result, err := s.db.ExecContext(
+		ctx, `
+UPDATE commands
+SET state = ?, response_status = ?, updated_at = ?
+WHERE state IN (?, ?, ?)`,
+		domain.CommandStatusRecoveryRequired.String(),
+		409,
+		now,
+		domain.CommandStatusQueued.String(),
+		domain.CommandStatusDispatching.String(),
+		domain.CommandStatusRunning.String(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("mark unfinished commands recovery required: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("unfinished command rows: %w", err)
+	}
+	return changed, nil
+}
+
+func (s *Store) MarkCommandRecoveryRequired(ctx context.Context, id domain.CommandID) error {
+	result, err := s.db.ExecContext(
+		ctx, `
+UPDATE commands
+SET state = ?, response_status = ?, updated_at = ?
+WHERE id = ? AND state IN (?, ?, ?)`,
+		domain.CommandStatusRecoveryRequired.String(),
+		409,
+		unixMillis(s.now()),
+		id.String(),
+		domain.CommandStatusQueued.String(),
+		domain.CommandStatusDispatching.String(),
+		domain.CommandStatusRunning.String(),
+	)
+	if err != nil {
+		return fmt.Errorf("mark command recovery required: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("recovery command rows: %w", err)
+	}
+	if changed == 0 {
+		return fmt.Errorf("%w: command %s", domain.ErrNotFound, id)
+	}
+	return nil
+}
+
 func readCommandByKeyTx(ctx context.Context, transaction *sql.Tx, sessionID domain.SessionID, key string) (CommandResult, bool, error) {
 	row := transaction.QueryRowContext(ctx, `
 SELECT id, session_id, kind, idempotency_key, request_hash, state,

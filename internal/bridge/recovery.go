@@ -36,7 +36,9 @@ func (m *Manager) recoverSession(ctx context.Context, runtime *liveRuntime, valu
 
 	m.setRecovering(value.ID(), true)
 	defer m.setRecovering(value.ID(), false)
-	err = runtime.client.Request(ctx, "session/load", acp.SessionLoadParams{
+	requestCtx, cancel := acpActionContext(ctx)
+	defer cancel()
+	err = runtime.client.Request(requestCtx, "session/load", acp.SessionLoadParams{
 		SessionID:  value.ACPSessionID().String(),
 		CWD:        workspace.RootPath(),
 		MCPServers: []any{},

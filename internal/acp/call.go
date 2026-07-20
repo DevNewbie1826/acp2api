@@ -17,14 +17,14 @@ type RequestCall struct {
 }
 
 func (c *Client) Request(ctx context.Context, method string, params any, destination any) error {
-	call, err := c.StartRequest(method, params)
+	call, err := c.StartRequest(ctx, method, params)
 	if err != nil {
 		return err
 	}
 	return call.Await(ctx, destination)
 }
 
-func (c *Client) StartRequest(method string, params any) (*RequestCall, error) {
+func (c *Client) StartRequest(ctx context.Context, method string, params any) (*RequestCall, error) {
 	id := strconv.FormatUint(c.nextID.Add(1), 10)
 	pending := make(chan response, 1)
 	if err := c.register(id, pending); err != nil {
@@ -35,7 +35,7 @@ func (c *Client) StartRequest(method string, params any) (*RequestCall, error) {
 		c.remove(id)
 		return nil, err
 	}
-	if err := c.write(envelope{JSONRPC: "2.0", ID: json.RawMessage(strconv.Quote(id)), Method: method, Params: payload}); err != nil {
+	if err := c.write(ctx, envelope{JSONRPC: "2.0", ID: json.RawMessage(strconv.Quote(id)), Method: method, Params: payload}); err != nil {
 		c.remove(id)
 		return nil, err
 	}

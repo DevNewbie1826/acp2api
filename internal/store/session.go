@@ -85,10 +85,9 @@ WHERE runtime_id = ? AND acp_session_id = ? AND deleted_at IS NULL`,
 func (s *Store) UpdateSession(ctx context.Context, value domain.Session) error {
 	result, err := s.db.ExecContext(
 		ctx, `
-UPDATE sessions SET state = ?, revision = ?, updated_at = ?
+UPDATE sessions SET state = ?, updated_at = ?
 WHERE id = ? AND deleted_at IS NULL`,
 		value.Status().String(),
-		value.Revision(),
 		unixMillis(value.UpdatedAt()),
 		value.ID().String(),
 	)

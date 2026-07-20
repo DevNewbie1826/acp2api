@@ -86,5 +86,12 @@ func validateListenAddress(address string) error {
 	if err != nil || port == 0 {
 		return fmt.Errorf("%w: %q", ErrInvalidListenAddress, address)
 	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%w: %q must be a loopback address", ErrInvalidListenAddress, address)
+	}
 	return nil
 }

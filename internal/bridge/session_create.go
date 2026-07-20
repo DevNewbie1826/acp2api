@@ -10,6 +10,9 @@ import (
 )
 
 func (m *Manager) CreateSession(ctx context.Context, input CreateSession) (domain.Session, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	workspace, err := m.store.GetWorkspace(ctx, input.WorkspaceID)
 	if err != nil {
 		return domain.Session{}, err
@@ -19,7 +22,9 @@ func (m *Manager) CreateSession(ctx context.Context, input CreateSession) (domai
 		return domain.Session{}, err
 	}
 	var created acp.SessionNewResult
-	if err := runtime.client.Request(ctx, "session/new", acp.SessionNewParams{
+	requestCtx, cancel := acpActionContext(ctx)
+	defer cancel()
+	if err := runtime.client.Request(requestCtx, "session/new", acp.SessionNewParams{
 		CWD:        workspace.RootPath(),
 		MCPServers: []any{},
 	}, &created); err != nil {
@@ -52,5 +57,6 @@ func (m *Manager) CreateSession(ctx context.Context, input CreateSession) (domai
 	if err := m.store.CreateSession(ctx, value, projection); err != nil {
 		return domain.Session{}, err
 	}
+	m.flushPendingUpdates(runtime.value.ID(), value)
 	return value, nil
 }

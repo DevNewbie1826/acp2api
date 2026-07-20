@@ -12,6 +12,9 @@ import (
 )
 
 func (m *Manager) Prompt(ctx context.Context, id domain.SessionID, text, idempotencyKey string) (PromptResult, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	value, err := m.store.GetSession(ctx, id)
 	if err != nil {
 		return PromptResult{}, err
@@ -49,16 +52,27 @@ func (m *Manager) Prompt(ctx context.Context, id domain.SessionID, text, idempot
 		return PromptResult{}, err
 	}
 	if started.Existing {
+		if err := existingCommandOutcome(started); err != nil {
+			return PromptResult{}, err
+		}
 		return PromptResult{CommandID: started.Command.ID(), Existing: true}, nil
 	}
 	if _, err := m.appendStatus(ctx, id, session.EventTurn, domain.CommandStatusRunning.String()); err != nil {
+		m.failCommand(ctx, command)
 		return PromptResult{}, err
 	}
 	active, err := value.WithStatus(domain.SessionStatusActive, m.clock.Now())
-	if err == nil {
-		_ = m.store.UpdateSession(ctx, active)
+	if err != nil {
+		m.failCommand(ctx, command)
+		return PromptResult{}, err
 	}
-	call, err := runtime.client.StartRequest("session/prompt", acp.SessionPromptParams{
+	if err := m.store.UpdateSession(ctx, active); err != nil {
+		m.failCommand(ctx, command)
+		return PromptResult{}, err
+	}
+	dispatch, cancel := acpActionContext(ctx)
+	defer cancel()
+	call, err := runtime.client.StartRequest(dispatch, "session/prompt", acp.SessionPromptParams{
 		SessionID: value.ACPSessionID().String(),
 		Prompt:    []acp.ContentBlock{{Type: "text", Text: text}},
 	})
@@ -72,6 +86,9 @@ func (m *Manager) Prompt(ctx context.Context, id domain.SessionID, text, idempot
 }
 
 func (m *Manager) Cancel(ctx context.Context, id domain.SessionID, idempotencyKey string) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	value, err := m.store.GetSession(ctx, id)
 	if err != nil {
 		return err
@@ -80,11 +97,17 @@ func (m *Manager) Cancel(ctx context.Context, id domain.SessionID, idempotencyKe
 	if err != nil {
 		return err
 	}
-	command, existing, err := m.beginSideEffect(ctx, id, domain.CommandKindCancel, idempotencyKey)
-	if err != nil || existing {
+	started, err := m.beginSideEffect(ctx, id, domain.CommandKindCancel, idempotencyKey)
+	if err != nil {
 		return err
 	}
-	if err := runtime.client.Notify(ctx, "session/cancel", acp.SessionIDParams{SessionID: value.ACPSessionID().String()}); err != nil {
+	if started.Existing {
+		return existingCommandOutcome(started)
+	}
+	command := started.Command
+	requestCtx, cancel := acpActionContext(ctx)
+	defer cancel()
+	if err := runtime.client.Notify(requestCtx, "session/cancel", acp.SessionIDParams{SessionID: value.ACPSessionID().String()}); err != nil {
 		m.failCommand(ctx, command)
 		return err
 	}
@@ -96,6 +119,9 @@ func (m *Manager) Cancel(ctx context.Context, id domain.SessionID, idempotencyKe
 }
 
 func (m *Manager) CloseSession(ctx context.Context, id domain.SessionID, idempotencyKey string) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	value, err := m.store.GetSession(ctx, id)
 	if err != nil {
 		return err
@@ -107,11 +133,17 @@ func (m *Manager) CloseSession(ctx context.Context, id domain.SessionID, idempot
 	if !runtime.value.Capabilities().Close {
 		return fmt.Errorf("%w: runtime does not support session close", domain.ErrUnsupported)
 	}
-	command, existing, err := m.beginSideEffect(ctx, id, domain.CommandKindClose, idempotencyKey)
-	if err != nil || existing {
+	started, err := m.beginSideEffect(ctx, id, domain.CommandKindClose, idempotencyKey)
+	if err != nil {
 		return err
 	}
-	if err := runtime.client.Request(ctx, "session/close", acp.SessionIDParams{SessionID: value.ACPSessionID().String()}, nil); err != nil {
+	if started.Existing {
+		return existingCommandOutcome(started)
+	}
+	command := started.Command
+	requestCtx, cancel := acpActionContext(ctx)
+	defer cancel()
+	if err := runtime.client.Request(requestCtx, "session/close", acp.SessionIDParams{SessionID: value.ACPSessionID().String()}, nil); err != nil {
 		m.failCommand(ctx, command)
 		return err
 	}
@@ -133,14 +165,12 @@ func (m *Manager) CloseSession(ctx context.Context, id domain.SessionID, idempot
 }
 
 func (m *Manager) DeleteSession(ctx context.Context, id domain.SessionID, idempotencyKey string) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	existing, err := m.store.GetCommandByKey(ctx, id, idempotencyKey)
 	if err == nil && existing.Command.Kind() == domain.CommandKindDelete {
-		if existing.Command.Status() == domain.CommandStatusSucceeded {
-			return nil
-		}
-		if existing.Command.Status() == domain.CommandStatusDispatching || existing.Command.Status() == domain.CommandStatusRunning {
-			return fmt.Errorf("%w: session deletion is in progress", domain.ErrConflict)
-		}
+		return existingCommandOutcome(existing)
 	}
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return err
@@ -179,55 +209,23 @@ func (m *Manager) DeleteSession(ctx context.Context, id domain.SessionID, idempo
 		return err
 	}
 	if started.Existing {
-		return nil
+		return existingCommandOutcome(started)
 	}
-	if err := runtime.client.Request(ctx, "session/delete", acp.SessionIDParams{SessionID: value.ACPSessionID().String()}, nil); err != nil {
-		failed, updateErr := command.WithStatus(domain.CommandStatusFailed, m.clock.Now())
-		if updateErr == nil {
-			_ = m.store.UpdateCommand(ctx, failed, 502, nil)
-		}
+	requestCtx, cancel := acpActionContext(ctx)
+	defer cancel()
+	if err := runtime.client.Request(requestCtx, "session/delete", acp.SessionIDParams{SessionID: value.ACPSessionID().String()}, nil); err != nil {
+		m.failCommand(ctx, command)
 		return err
 	}
-	event, err := m.store.TombstoneSession(ctx, id, &commandID)
+	durable, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	event, err := m.store.TombstoneSession(durable, id, &commandID)
 	if err != nil {
+		m.markUnavailable(durable, value)
+		_, _ = m.appendStatus(durable, id, session.EventRuntime, "reconciliation_required")
+		m.failCommand(durable, command)
 		return err
 	}
 	m.hub.Publish(id, event)
-	succeeded, updateErr := command.WithStatus(domain.CommandStatusSucceeded, m.clock.Now())
-	if updateErr == nil {
-		_ = m.store.UpdateCommand(ctx, succeeded, 204, nil)
-	}
 	return nil
-}
-
-func (m *Manager) executePrompt(command domain.Command, call *acp.RequestCall) {
-	context, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	var result acp.SessionPromptResult
-	err := call.Await(context, &result)
-	status := domain.CommandStatusSucceeded
-	turnState := "completed"
-	responseStatus := 200
-	if err != nil {
-		status = domain.CommandStatusFailed
-		turnState = "failed"
-		responseStatus = 502
-	} else if result.StopReason == "cancelled" {
-		status = domain.CommandStatusCancelled
-		turnState = "cancelled"
-	}
-	updated, updateErr := command.WithStatus(status, m.clock.Now())
-	if updateErr == nil {
-		_ = m.store.UpdateCommand(context, updated, responseStatus, nil)
-	}
-	if _, appendErr := m.appendStatus(context, command.SessionID(), session.EventTurn, turnState); appendErr != nil {
-		m.logger.Error("record prompt completion", "command_id", command.ID(), "error", appendErr)
-	}
-	current, getErr := m.store.GetSession(context, command.SessionID())
-	if getErr == nil {
-		idle, idleErr := current.WithStatus(domain.SessionStatusIdle, m.clock.Now())
-		if idleErr == nil {
-			_ = m.store.UpdateSession(context, idle)
-		}
-	}
 }

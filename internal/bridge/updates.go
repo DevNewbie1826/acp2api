@@ -12,24 +12,10 @@ import (
 	"acp2api/internal/session"
 )
 
-func (m *Manager) consumeNotifications(runtime *liveRuntime) {
-	for {
-		select {
-		case <-runtime.client.Done():
-			return
-		case notification := <-runtime.client.Notifications():
-			if !m.isCurrent(runtime) {
-				return
-			}
-			if notification.Method != "session/update" {
-				continue
-			}
-			m.recordACPUpdate(runtime, notification)
-		}
-	}
-}
-
 func (m *Manager) recordACPUpdate(runtime *liveRuntime, notification acp.Notification) {
+	if notification.Method != "session/update" || !m.isCurrent(runtime) {
+		return
+	}
 	var params acp.SessionUpdateParams
 	if err := json.Unmarshal(notification.Params, &params); err != nil {
 		m.logger.Error("decode ACP update", "runtime_id", runtime.value.ID(), "error", err)
@@ -42,27 +28,53 @@ func (m *Manager) recordACPUpdate(runtime *liveRuntime, notification acp.Notific
 	}
 	value, err := m.store.FindSessionByACP(context.Background(), runtime.value.ID(), acpSessionID)
 	if err != nil {
-		if !errors.Is(err, domain.ErrNotFound) {
+		if errors.Is(err, domain.ErrNotFound) {
+			if !m.bufferPendingUpdate(runtime.value.ID(), acpSessionID, params.Update) {
+				m.logger.Error("pending ACP update buffer exhausted", "runtime_id", runtime.value.ID(), "acp_session_id", acpSessionID)
+				go m.stopRuntime(runtime)
+				return
+			}
+			m.flushPendingIfMapped(context.Background(), runtime.value.ID(), acpSessionID)
+		} else {
 			m.logger.Error("find bridge session for ACP update", "error", err)
 		}
 		return
 	}
+	m.recordMappedACPUpdate(runtime.value.ID(), value, params.Update)
+}
+
+func (m *Manager) recordMappedACPUpdate(runtimeID domain.RuntimeID, value domain.Session, update json.RawMessage) {
 	if m.isRecovering(value.ID()) {
 		return
 	}
-	eventType, payload, err := normalizeACPUpdate(params.Update)
+	eventType, payload, err := normalizeACPUpdate(update)
 	if err != nil {
 		m.logger.Error("normalize ACP update", "session_id", value.ID(), "error", err)
 		return
 	}
 	event, _, err := m.store.AppendEvent(context.Background(), value.ID(), eventType, payload)
 	if err != nil {
-		if !errors.Is(err, domain.ErrDeleted) {
+		if errors.Is(err, domain.ErrConflict) {
+			m.logger.Error("session projection limit reached", "session_id", value.ID(), "error", err)
+			go func() {
+				m.markRuntimeSessionsUnavailable(context.Background(), runtimeID)
+				m.stopLiveRuntime(runtimeID)
+			}()
+		} else if !errors.Is(err, domain.ErrDeleted) {
 			m.logger.Error("persist ACP update", "session_id", value.ID(), "error", err)
 		}
 		return
 	}
 	m.hub.Publish(value.ID(), event)
+}
+
+func (m *Manager) stopLiveRuntime(id domain.RuntimeID) {
+	m.mu.RLock()
+	runtime := m.runtimes[id]
+	m.mu.RUnlock()
+	if runtime != nil {
+		m.stopRuntime(runtime)
+	}
 }
 
 func (m *Manager) isCurrent(runtime *liveRuntime) bool {

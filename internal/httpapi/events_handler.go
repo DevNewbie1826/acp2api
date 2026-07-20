@@ -14,7 +14,11 @@ func (s *Server) sessionEvents(writer http.ResponseWriter, request *http.Request
 		WriteError(writer, apiError)
 		return
 	}
-	updates, unsubscribe := s.manager.Subscribe(id)
+	updates, unsubscribe, err := s.manager.Subscribe(id)
+	if err != nil {
+		s.writeBridgeError(writer, err)
+		return
+	}
 	defer unsubscribe()
 
 	snapshot, err := s.manager.GetSession(request.Context(), id)
@@ -41,14 +45,28 @@ func (s *Server) sessionEvents(writer http.ResponseWriter, request *http.Request
 		}
 	} else {
 		last = cursor
-		if err := s.writeReplay(request, stream, id, &last); err != nil {
-			s.writeBridgeError(writer, err)
+		truncated, err := s.writeReplay(request, stream, id, &last)
+		if err != nil {
+			s.logger.Error("replay SSE events", "session_id", id, "error", err)
 			return
 		}
+		if truncated {
+			last = snapshot.Projection.Revision
+			if err := stream.Send("snapshot", strconv.FormatUint(last, 10), sessionResponse(snapshot)); err != nil {
+				return
+			}
+		}
 	}
-	if err := s.writeReplay(request, stream, id, &last); err != nil {
-		s.writeBridgeError(writer, err)
+	truncated, err := s.writeReplay(request, stream, id, &last)
+	if err != nil {
+		s.logger.Error("replay live SSE events", "session_id", id, "error", err)
 		return
+	}
+	if truncated {
+		last = snapshot.Projection.Revision
+		if err := stream.Send("snapshot", strconv.FormatUint(last, 10), sessionResponse(snapshot)); err != nil {
+			return
+		}
 	}
 
 	for {
@@ -70,21 +88,24 @@ func (s *Server) sessionEvents(writer http.ResponseWriter, request *http.Request
 	}
 }
 
-func (s *Server) writeReplay(request *http.Request, stream *SSEWriter, id domain.SessionID, last *uint64) error {
-	events, err := s.manager.EventsAfter(request.Context(), id, *last)
+func (s *Server) writeReplay(request *http.Request, stream *SSEWriter, id domain.SessionID, last *uint64) (bool, error) {
+	events, truncated, err := s.manager.EventsAfter(request.Context(), id, *last)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if truncated {
+		return true, nil
 	}
 	for _, event := range events {
 		if event.Revision <= *last {
 			continue
 		}
 		if err := writeEvent(stream, event); err != nil {
-			return err
+			return false, err
 		}
 		*last = event.Revision
 	}
-	return nil
+	return false, nil
 }
 
 func writeEvent(stream *SSEWriter, event session.Event) error {

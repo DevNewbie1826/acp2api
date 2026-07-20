@@ -57,4 +57,8 @@ func TestIdempotencyKey(t *testing.T) {
 	if apiError != nil || key != "request-1" {
 		t.Fatalf("key/error = %q/%v", key, apiError)
 	}
+	request.Header.Set("Idempotency-Key", strings.Repeat("a", 257))
+	if _, apiError := httpapi.IdempotencyKey(request); apiError == nil || apiError.Code != "bad_request" {
+		t.Fatalf("oversize key error = %#v", apiError)
+	}
 }

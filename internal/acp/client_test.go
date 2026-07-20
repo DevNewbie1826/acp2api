@@ -97,3 +97,61 @@ func TestClientRejectsMalformedResponse(t *testing.T) {
 		t.Fatalf("error = %v, want ErrMalformed", err)
 	}
 }
+
+func TestClientCancelsBlockedWrite(t *testing.T) {
+	transport := newBlockingTransport()
+	client := acp.NewClient(transport, transport)
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := client.Request(ctx, "ping", nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context deadline exceeded", err)
+	}
+}
+
+func TestClientReturnsClosedAfterPeerExit(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	client := acp.NewClient(clientConn, clientConn)
+	t.Cleanup(func() { _ = client.Close() })
+
+	if err := serverConn.Close(); err != nil {
+		t.Fatalf("close peer: %v", err)
+	}
+	select {
+	case <-client.Done():
+	case <-time.After(time.Second):
+		t.Fatal("client did not observe peer exit")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := client.Request(ctx, "ping", nil, nil)
+	if !errors.Is(err, acp.ErrClosed) {
+		t.Fatalf("error = %v, want ErrClosed", err)
+	}
+}
+
+type blockingTransport struct {
+	released chan struct{}
+	once     sync.Once
+}
+
+func newBlockingTransport() *blockingTransport {
+	return &blockingTransport{released: make(chan struct{})}
+}
+
+func (t *blockingTransport) Read(_ []byte) (int, error) {
+	<-t.released
+	return 0, io.EOF
+}
+
+func (t *blockingTransport) Write(_ []byte) (int, error) {
+	<-t.released
+	return 0, io.ErrClosedPipe
+}
+
+func (t *blockingTransport) Close() error {
+	t.once.Do(func() { close(t.released) })
+	return nil
+}

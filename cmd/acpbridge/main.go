@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"acp2api/internal/bridge"
 	"acp2api/internal/clock"
@@ -32,19 +33,26 @@ func main() {
 
 	manager := bridge.NewManager(database, clock.RealClock{}, logger)
 	defer manager.Close()
-	if err := manager.Restore(context.Background()); err != nil {
+	restore, cancelRestore := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelRestore()
+	if err := manager.Restore(restore); err != nil {
 		logger.Error("restore runtimes", "error", err)
 		os.Exit(1)
 	}
 
 	server := &http.Server{
-		Addr:    settings.ListenAddress,
-		Handler: httpapi.NewServer(manager, logger).Handler(),
+		Addr:              settings.ListenAddress,
+		Handler:           httpapi.NewServer(manager, logger).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	stop, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	shutdownComplete := make(chan struct{})
 	go func() {
 		<-stop.Done()
+		defer close(shutdownComplete)
 		shutdown, cancel := context.WithTimeout(context.Background(), settings.ShutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {
@@ -53,8 +61,12 @@ func main() {
 	}()
 
 	logger.Info("starting ACP Bridge", "listen_address", settings.ListenAddress)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = server.ListenAndServe()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("serve", "error", err)
 		os.Exit(1)
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownComplete
 	}
 }

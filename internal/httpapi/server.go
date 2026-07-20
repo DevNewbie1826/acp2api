@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"os"
 
+	"acp2api/internal/acp"
 	"acp2api/internal/bridge"
 	"acp2api/internal/domain"
 )
@@ -14,6 +16,8 @@ type Server struct {
 	manager *bridge.Manager
 	logger  *slog.Logger
 }
+
+const maxRequestBodyBytes = 1 << 20
 
 func NewServer(manager *bridge.Manager, logger *slog.Logger) *Server {
 	if logger == nil {
@@ -45,7 +49,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/sessions/{sessionID}/cancel", s.cancelSession)
 	mux.HandleFunc("POST /v1/sessions/{sessionID}/close", s.closeSession)
 	mux.HandleFunc("DELETE /v1/sessions/{sessionID}", s.deleteSession)
-	return mux
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Body != nil {
+			request.Body = http.MaxBytesReader(writer, request.Body, maxRequestBodyBytes)
+		}
+		mux.ServeHTTP(writer, request)
+	})
 }
 
 func (s *Server) health(writer http.ResponseWriter, _ *http.Request) {
@@ -60,6 +69,18 @@ func (s *Server) writeBridgeError(writer http.ResponseWriter, err error) {
 		WriteError(writer, Conflict(err.Error()))
 	case errors.Is(err, domain.ErrUnsupported):
 		WriteError(writer, Unsupported(err.Error()))
+	case errors.Is(err, acp.ErrRemote), errors.Is(err, acp.ErrClosed), errors.Is(err, acp.ErrMalformed):
+		WriteError(writer, &Error{
+			Status:  http.StatusBadGateway,
+			Code:    "acp_unavailable",
+			Message: "ACP runtime is unavailable",
+		})
+	case errors.Is(err, context.DeadlineExceeded):
+		WriteError(writer, &Error{
+			Status:  http.StatusGatewayTimeout,
+			Code:    "acp_timeout",
+			Message: "ACP runtime did not respond in time",
+		})
 	case errors.Is(err, domain.ErrInvalidID),
 		errors.Is(err, domain.ErrInvalidWorkspace),
 		errors.Is(err, domain.ErrInvalidRuntime),

@@ -7,6 +7,16 @@ import (
 )
 
 func (m *Manager) Restore(ctx context.Context) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	recovered, err := m.store.MarkUnfinishedCommandsRecoveryRequired(ctx)
+	if err != nil {
+		return err
+	}
+	if recovered > 0 {
+		m.logger.Warn("marked unfinished commands recovery required", "count", recovered)
+	}
 	runtimes, err := m.store.ListRuntimes(ctx)
 	if err != nil {
 		return err
@@ -26,6 +36,9 @@ func (m *Manager) Restore(ctx context.Context) error {
 }
 
 func (m *Manager) Close() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	runtimes := m.runtimes
 	m.runtimes = make(map[domain.RuntimeID]*liveRuntime)

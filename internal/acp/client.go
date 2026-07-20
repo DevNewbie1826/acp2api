@@ -3,7 +3,6 @@ package acp
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -24,10 +23,15 @@ type response struct {
 	err    error
 }
 
+type outbound struct {
+	message envelope
+	result  chan error
+}
+
 type Client struct {
 	reader        io.Reader
 	writer        io.Writer
-	writerMu      sync.Mutex
+	writes        chan outbound
 	pendingMu     sync.Mutex
 	pending       map[string]chan response
 	notifications chan Notification
@@ -46,8 +50,10 @@ func NewClient(reader io.Reader, writer io.Writer) *Client {
 		writer:        writer,
 		pending:       make(map[string]chan response),
 		notifications: make(chan Notification, 128),
+		writes:        make(chan outbound, 64),
 		done:          make(chan struct{}),
 	}
+	go client.writeLoop()
 	go client.readLoop()
 	return client
 }
@@ -78,15 +84,21 @@ func (c *Client) Notify(ctx context.Context, method string, params any) error {
 	if err != nil {
 		return err
 	}
-	return c.write(envelope{JSONRPC: "2.0", Method: method, Params: payload})
+	return c.write(ctx, envelope{JSONRPC: "2.0", Method: method, Params: payload})
 }
 
 func (c *Client) Close() error {
 	c.close(ErrClosed)
-	if closer, ok := c.reader.(io.Closer); ok {
-		return closer.Close()
+	var writeErr error
+	if closer, ok := c.writer.(io.Closer); ok {
+		writeErr = closer.Close()
 	}
-	return nil
+	if closer, ok := c.reader.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			return err
+		}
+	}
+	return writeErr
 }
 
 func (c *Client) register(id string, pending chan response) error {
@@ -112,77 +124,46 @@ func (c *Client) remove(id string) {
 	c.pendingMu.Unlock()
 }
 
-func (c *Client) write(message envelope) error {
-	c.writerMu.Lock()
-	defer c.writerMu.Unlock()
+func (c *Client) write(ctx context.Context, message envelope) error {
+	outbound := outbound{message: message, result: make(chan error, 1)}
 	select {
+	case c.writes <- outbound:
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-c.done:
 		return c.err()
-	default:
 	}
-	if err := json.NewEncoder(c.writer).Encode(message); err != nil {
-		c.close(fmt.Errorf("write ACP message: %w", err))
+	select {
+	case err := <-outbound.result:
+		return err
+	case <-ctx.Done():
+		_ = c.Close()
+		return ctx.Err()
+	case <-c.done:
 		return c.err()
 	}
-	return nil
 }
 
-func (c *Client) readLoop() {
-	decoder := json.NewDecoder(c.reader)
+func (c *Client) writeLoop() {
+	encoder := json.NewEncoder(c.writer)
 	for {
-		var message envelope
-		if err := decoder.Decode(&message); err != nil {
-			if errors.Is(err, io.EOF) {
-				c.close(ErrClosed)
-				return
-			}
-			c.close(fmt.Errorf("%w: decode ACP message: %v", ErrMalformed, err))
+		select {
+		case <-c.done:
 			return
-		}
-		if message.JSONRPC != "2.0" {
-			c.close(fmt.Errorf("%w: expected jsonrpc 2.0", ErrMalformed))
-			return
-		}
-		if message.Method != "" {
-			c.handlerMu.RLock()
-			handler := c.handler
-			c.handlerMu.RUnlock()
-			if handler != nil {
-				handler(Notification{Method: message.Method, Params: message.Params})
-				continue
+		case outbound := <-c.writes:
+			err := encoder.Encode(outbound.message)
+			if err != nil {
+				c.close(fmt.Errorf("write ACP message: %w", err))
 			}
 			select {
-			case c.notifications <- Notification{Method: message.Method, Params: message.Params}:
+			case outbound.result <- err:
 			case <-c.done:
+			}
+			if err != nil {
 				return
 			}
-			continue
 		}
-		c.dispatchResponse(message)
 	}
-}
-
-func (c *Client) dispatchResponse(message envelope) {
-	if len(message.ID) == 0 {
-		c.close(fmt.Errorf("%w: response missing id", ErrMalformed))
-		return
-	}
-	var id string
-	if err := json.Unmarshal(message.ID, &id); err != nil {
-		c.close(fmt.Errorf("%w: response id: %v", ErrMalformed, err))
-		return
-	}
-	c.pendingMu.Lock()
-	pending := c.pending[id]
-	c.pendingMu.Unlock()
-	if pending == nil {
-		return
-	}
-	if message.Error != nil {
-		pending <- response{err: message.Error}
-		return
-	}
-	pending <- response{result: message.Result}
 }
 
 func (c *Client) close(err error) {

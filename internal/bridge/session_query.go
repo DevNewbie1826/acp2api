@@ -24,10 +24,10 @@ func (m *Manager) ListSessions(ctx context.Context, filter store.SessionFilter) 
 	return m.store.ListSessions(ctx, filter)
 }
 
-func (m *Manager) EventsAfter(ctx context.Context, id domain.SessionID, revision uint64) ([]session.Event, error) {
+func (m *Manager) EventsAfter(ctx context.Context, id domain.SessionID, revision uint64) ([]session.Event, bool, error) {
 	return m.store.EventsAfter(ctx, id, revision)
 }
 
-func (m *Manager) Subscribe(id domain.SessionID) (<-chan session.Event, func()) {
+func (m *Manager) Subscribe(id domain.SessionID) (<-chan session.Event, func(), error) {
 	return m.hub.Subscribe(id)
 }

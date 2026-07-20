@@ -53,6 +53,13 @@ func TestLoadFrom(t *testing.T) {
 			wantErr: config.ErrInvalidListenAddress,
 		},
 		{
+			name: "rejects non-loopback listener",
+			env: map[string]string{
+				config.EnvListenAddress: "0.0.0.0:8080",
+			},
+			wantErr: config.ErrInvalidListenAddress,
+		},
+		{
 			name: "rejects blank SQLite path",
 			env: map[string]string{
 				config.EnvSQLitePath: "  ",

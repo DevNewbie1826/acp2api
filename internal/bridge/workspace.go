@@ -3,13 +3,17 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"acp2api/internal/domain"
 )
 
 func (m *Manager) CreateWorkspace(ctx context.Context, rootPath string) (domain.Workspace, error) {
-	cleanPath := filepath.Clean(rootPath)
+	cleanPath, err := canonicalWorkspacePath(rootPath)
+	if err != nil {
+		return domain.Workspace{}, err
+	}
 	id, err := domain.NewWorkspaceID()
 	if err != nil {
 		return domain.Workspace{}, fmt.Errorf("create workspace ID: %w", err)
@@ -23,6 +27,22 @@ func (m *Manager) CreateWorkspace(ctx context.Context, rootPath string) (domain.
 		return domain.Workspace{}, err
 	}
 	return workspace, nil
+}
+
+func canonicalWorkspacePath(rootPath string) (string, error) {
+	cleanPath := filepath.Clean(rootPath)
+	if !filepath.IsAbs(cleanPath) {
+		return "", fmt.Errorf("%w: workspace path must be absolute", domain.ErrInvalidWorkspace)
+	}
+	resolvedPath, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve workspace path: %v", domain.ErrInvalidWorkspace, err)
+	}
+	info, err := os.Stat(resolvedPath)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("%w: workspace path must be an existing directory", domain.ErrInvalidWorkspace)
+	}
+	return resolvedPath, nil
 }
 
 func (m *Manager) GetWorkspace(ctx context.Context, id domain.WorkspaceID) (domain.Workspace, error) {

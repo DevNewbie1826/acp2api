@@ -38,5 +38,8 @@ func IdempotencyKey(request *http.Request) (string, *Error) {
 	if strings.ContainsAny(key, "\r\n") {
 		return "", BadRequest("Idempotency-Key must not contain control characters")
 	}
+	if len(key) > 256 {
+		return "", BadRequest("Idempotency-Key must be at most 256 bytes")
+	}
 	return key, nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -11,7 +12,11 @@ func (s *server) newSession(request request) {
 	var params struct {
 		CWD string `json:"cwd"`
 	}
-	if !s.decodeParams(request, &params) || params.CWD == "" {
+	if !s.decodeParams(request, &params) {
+		return
+	}
+	if params.CWD == "" {
+		s.respondError(request.ID, -32602, "cwd is required")
 		return
 	}
 	s.mu.Lock()
@@ -37,19 +42,34 @@ func (s *server) listSessions(request request) {
 		}
 	}
 	s.mu.Unlock()
+	sort.Slice(sessions, func(left, right int) bool {
+		return sessions[left]["sessionId"] < sessions[right]["sessionId"]
+	})
 	s.respond(request.ID, map[string]any{"sessions": sessions})
 }
 
 func (s *server) loadSession(request request) {
-	id, session, ok := s.sessionFromRequest(request)
-	if !ok {
+	var params struct {
+		SessionID string `json:"sessionId"`
+		CWD       string `json:"cwd"`
+	}
+	if !s.decodeParams(request, &params) {
+		return
+	}
+	if params.SessionID == "" || params.CWD == "" {
+		s.respondError(request.ID, -32602, "sessionId and cwd are required")
 		return
 	}
 	s.mu.Lock()
+	session := s.sessions[params.SessionID]
+	if session == nil {
+		session = &fakeSession{id: params.SessionID, cwd: params.CWD}
+		s.sessions[params.SessionID] = session
+	}
 	messages := append([]fakeMessage(nil), session.messages...)
 	s.mu.Unlock()
 	for _, message := range messages {
-		s.update(id, map[string]any{
+		s.update(params.SessionID, map[string]any{
 			"sessionUpdate": message.role + "_message_chunk",
 			"messageId":     message.id,
 			"content":       map[string]string{"type": "text", "text": message.content},

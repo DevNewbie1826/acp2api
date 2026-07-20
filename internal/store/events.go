@@ -11,7 +11,17 @@ import (
 	"acp2api/internal/session"
 )
 
+const (
+	maxEventPayloadBytes = 256 << 10
+	maxProjectionBytes   = 8 << 20
+	maxReplayEvents      = 1000
+	maxReplayBytes       = 8 << 20
+)
+
 func (s *Store) AppendEvent(ctx context.Context, id domain.SessionID, eventType session.EventType, payload json.RawMessage) (session.Event, session.Projection, error) {
+	if len(payload) > maxEventPayloadBytes {
+		return session.Event{}, session.Projection{}, fmt.Errorf("%w: event payload exceeds %d bytes", domain.ErrConflict, maxEventPayloadBytes)
+	}
 	transaction, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return session.Event{}, session.Projection{}, fmt.Errorf("begin event append: %w", err)
@@ -39,6 +49,9 @@ func (s *Store) AppendEvent(ctx context.Context, id domain.SessionID, eventType 
 	encoded, err := json.Marshal(next)
 	if err != nil {
 		return session.Event{}, session.Projection{}, fmt.Errorf("encode next projection: %w", err)
+	}
+	if len(encoded) > maxProjectionBytes {
+		return session.Event{}, session.Projection{}, fmt.Errorf("%w: session projection exceeds %d bytes", domain.ErrConflict, maxProjectionBytes)
 	}
 	now := unixMillis(s.now())
 	if _, err := transaction.ExecContext(ctx, `
@@ -84,32 +97,40 @@ func canonicalEvent(event session.Event, projection session.Projection) (session
 	return event, nil
 }
 
-func (s *Store) EventsAfter(ctx context.Context, id domain.SessionID, revision uint64) ([]session.Event, error) {
+func (s *Store) EventsAfter(ctx context.Context, id domain.SessionID, revision uint64) ([]session.Event, bool, error) {
 	if err := s.ensureLiveSession(ctx, id); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT revision, type, payload_json FROM session_events
-WHERE session_id = ? AND revision > ? ORDER BY revision`, id.String(), revision)
+WHERE session_id = ? AND revision > ? ORDER BY revision LIMIT ?`, id.String(), revision, maxReplayEvents+1)
 	if err != nil {
-		return nil, fmt.Errorf("read session events: %w", err)
+		return nil, false, fmt.Errorf("read session events: %w", err)
 	}
 	defer rows.Close()
 
 	var events []session.Event
+	var replayBytes int
 	for rows.Next() {
 		var event session.Event
 		var rawType string
 		if err := rows.Scan(&event.Revision, &rawType, &event.Payload); err != nil {
-			return nil, fmt.Errorf("scan session event: %w", err)
+			return nil, false, fmt.Errorf("scan session event: %w", err)
 		}
 		event.Type = session.EventType(rawType)
+		replayBytes += len(event.Payload)
+		if replayBytes > maxReplayBytes {
+			return nil, true, nil
+		}
 		events = append(events, event)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate session events: %w", err)
+		return nil, false, fmt.Errorf("iterate session events: %w", err)
 	}
-	return events, nil
+	if len(events) > maxReplayEvents {
+		return nil, true, nil
+	}
+	return events, false, nil
 }
 
 func (s *Store) TombstoneSession(ctx context.Context, id domain.SessionID, commandID *domain.CommandID) (session.Event, error) {
@@ -158,6 +179,31 @@ UPDATE sessions SET state = ?, revision = ?, deleted_at = ?, updated_at = ? WHER
 	if _, err := transaction.ExecContext(ctx, `
 INSERT INTO tombstones (session_id, delete_command_id, deleted_at) VALUES (?, ?, ?)`, id.String(), command, now); err != nil {
 		return session.Event{}, translateConstraint(err, "create tombstone")
+	}
+	if commandID != nil {
+		result, err := transaction.ExecContext(
+			ctx, `
+UPDATE commands
+SET state = ?, response_status = ?, updated_at = ?
+WHERE id = ? AND state IN (?, ?, ?)`,
+			domain.CommandStatusSucceeded.String(),
+			204,
+			now,
+			commandID.String(),
+			domain.CommandStatusQueued.String(),
+			domain.CommandStatusDispatching.String(),
+			domain.CommandStatusRunning.String(),
+		)
+		if err != nil {
+			return session.Event{}, fmt.Errorf("complete deletion command: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return session.Event{}, fmt.Errorf("deletion command rows: %w", err)
+		}
+		if changed != 1 {
+			return session.Event{}, fmt.Errorf("%w: deletion command %s", domain.ErrConflict, commandID)
+		}
 	}
 	if err := transaction.Commit(); err != nil {
 		return session.Event{}, fmt.Errorf("commit session deletion: %w", err)
