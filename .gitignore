@@ -1,0 +1,25 @@
+# Keep .omo plan artifacts tracked.
+
+# Go
+bin/
+*.test
+*.out
+coverage.out
+
+# SQLite
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+
+# Local evidence / scratch
+evidence/
+artifacts/
+tmp/
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/
