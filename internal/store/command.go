@@ -24,11 +24,6 @@ func (s *Store) BeginCommand(ctx context.Context, command domain.Command) (Comma
 	}
 	defer transaction.Rollback()
 
-	if deleted, err := tombstonedTx(ctx, transaction, command.SessionID()); err != nil {
-		return CommandResult{}, err
-	} else if deleted {
-		return CommandResult{}, fmt.Errorf("%w: session %s", domain.ErrDeleted, command.SessionID())
-	}
 	existing, found, err := readCommandByKeyTx(ctx, transaction, command.SessionID(), command.IdempotencyKey())
 	if err != nil {
 		return CommandResult{}, err
@@ -42,6 +37,11 @@ func (s *Store) BeginCommand(ctx context.Context, command domain.Command) (Comma
 			return CommandResult{}, fmt.Errorf("commit existing command read: %w", err)
 		}
 		return existing, nil
+	}
+	if deleted, err := tombstonedTx(ctx, transaction, command.SessionID()); err != nil {
+		return CommandResult{}, err
+	} else if deleted {
+		return CommandResult{}, fmt.Errorf("%w: session %s", domain.ErrDeleted, command.SessionID())
 	}
 
 	if command.Kind() == domain.CommandKindPrompt {
@@ -116,6 +116,14 @@ func (s *Store) GetCommand(ctx context.Context, id domain.CommandID) (CommandRes
 SELECT id, session_id, kind, idempotency_key, request_hash, state,
        response_status, response_json, created_at, updated_at
 FROM commands WHERE id = ?`, id.String())
+	return scanCommand(row)
+}
+
+func (s *Store) GetCommandByKey(ctx context.Context, sessionID domain.SessionID, key string) (CommandResult, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, session_id, kind, idempotency_key, request_hash, state,
+       response_status, response_json, created_at, updated_at
+FROM commands WHERE session_id = ? AND idempotency_key = ?`, sessionID.String(), key)
 	return scanCommand(row)
 }
 
