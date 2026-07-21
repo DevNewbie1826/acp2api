@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"reflect"
 	"sync"
 	"sync/atomic"
 )
@@ -31,6 +32,7 @@ type outbound struct {
 type Client struct {
 	reader        io.Reader
 	writer        io.Writer
+	sharedCloser  io.Closer
 	writes        chan outbound
 	pendingMu     sync.Mutex
 	pending       map[string]chan response
@@ -39,15 +41,30 @@ type Client struct {
 	handler       func(Notification)
 	done          chan struct{}
 	closeOnce     sync.Once
+	transportOnce sync.Once
+	transportErr  error
 	terminalMu    sync.RWMutex
 	terminalErr   error
 	nextID        atomic.Uint64
 }
 
+// NewClient builds a client over separate reader/writer endpoints. When both
+// endpoints are two faces of one duplex transport (a net.Conn, *os.File, or
+// any value used for both directions), prefer NewClientWithCloser so Close
+// closes the shared transport exactly once.
 func NewClient(reader io.Reader, writer io.Writer) *Client {
+	return NewClientWithCloser(reader, writer, nil)
+}
+
+// NewClientWithCloser builds a client whose Close closes closer exactly once.
+// Pass the shared transport as closer when reader and writer back one duplex
+// connection; pass nil for independent endpoints, in which case each endpoint
+// that implements io.Closer is closed separately.
+func NewClientWithCloser(reader io.Reader, writer io.Writer, closer io.Closer) *Client {
 	client := &Client{
 		reader:        reader,
 		writer:        writer,
+		sharedCloser:  closer,
 		pending:       make(map[string]chan response),
 		notifications: make(chan Notification, 128),
 		writes:        make(chan outbound, 64),
@@ -89,16 +106,35 @@ func (c *Client) Notify(ctx context.Context, method string, params any) error {
 
 func (c *Client) Close() error {
 	c.close(ErrClosed)
-	var writeErr error
-	if closer, ok := c.writer.(io.Closer); ok {
-		writeErr = closer.Close()
-	}
-	if closer, ok := c.reader.(io.Closer); ok {
-		if err := closer.Close(); err != nil {
-			return err
+	c.transportOnce.Do(func() {
+		if c.sharedCloser != nil {
+			c.transportErr = c.sharedCloser.Close()
+			return
 		}
+		var writeErr error
+		if closer, ok := c.writer.(io.Closer); ok {
+			writeErr = closer.Close()
+		}
+		if closer, ok := c.reader.(io.Closer); ok && !sameCloser(c.reader, c.writer) {
+			if err := closer.Close(); err != nil {
+				c.transportErr = err
+				return
+			}
+		}
+		c.transportErr = writeErr
+	})
+	return c.transportErr
+}
+
+// sameCloser reports whether reader and writer are the identical value, so a
+// shared transport (one *os.File or net.Conn used for both directions) is
+// closed exactly once. Non-comparable concrete types (structs holding slices
+// or maps) can never test identical, so they report false without panicking.
+func sameCloser(reader io.Reader, writer io.Writer) bool {
+	if !reflect.ValueOf(reader).Comparable() {
+		return false
 	}
-	return writeErr
+	return any(reader) == any(writer)
 }
 
 func (c *Client) register(id string, pending chan response) error {
@@ -125,6 +161,13 @@ func (c *Client) remove(id string) {
 }
 
 func (c *Client) write(ctx context.Context, message envelope) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return c.err()
+	default:
+	}
 	outbound := outbound{message: message, result: make(chan error, 1)}
 	select {
 	case c.writes <- outbound:

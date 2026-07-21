@@ -22,7 +22,7 @@ func (s *Store) BeginCommand(ctx context.Context, command domain.Command) (Comma
 	if err != nil {
 		return CommandResult{}, fmt.Errorf("begin command: %w", err)
 	}
-	defer transaction.Rollback()
+	defer func() { _ = transaction.Rollback() }()
 
 	existing, found, err := readCommandByKeyTx(ctx, transaction, command.SessionID(), command.IdempotencyKey())
 	if err != nil {

@@ -52,7 +52,7 @@ FROM runtimes WHERE deleted_at IS NULL ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list runtimes: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var runtimes []domain.Runtime
 	for rows.Next() {
@@ -107,7 +107,7 @@ func (s *Store) DeleteRuntime(ctx context.Context, id domain.RuntimeID) error {
 	if err != nil {
 		return fmt.Errorf("begin runtime deletion: %w", err)
 	}
-	defer transaction.Rollback()
+	defer func() { _ = transaction.Rollback() }()
 
 	var activeSessions int
 	if err := transaction.QueryRowContext(ctx, `

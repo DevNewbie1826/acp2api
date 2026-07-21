@@ -2,8 +2,13 @@ package bridge
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
+
+// ErrInvalidCompactionConfig reports that a CompactionConfig is unusable.
+var ErrInvalidCompactionConfig = errors.New("invalid compaction config")
 
 // CompactionConfig holds tuning parameters for background database compaction.
 type CompactionConfig struct {
@@ -23,9 +28,35 @@ func DefaultCompactionConfig() CompactionConfig {
 	}
 }
 
+// Validate rejects zero or negative parameters that would panic the ticker
+// or delete all retained data.
+func (c CompactionConfig) Validate() error {
+	if c.Interval <= 0 {
+		return fmt.Errorf("%w: interval must be positive", ErrInvalidCompactionConfig)
+	}
+	if c.EventRetain < 1 {
+		return fmt.Errorf("%w: event retain must be at least 1", ErrInvalidCompactionConfig)
+	}
+	if c.CommandMaxAge <= 0 {
+		return fmt.Errorf("%w: command max age must be positive", ErrInvalidCompactionConfig)
+	}
+	if c.DeletedMaxAge <= 0 {
+		return fmt.Errorf("%w: deleted max age must be positive", ErrInvalidCompactionConfig)
+	}
+	return nil
+}
+
 // StartCompaction launches a background goroutine that periodically compacts the DB.
 // Stops when ctx is cancelled. Must be called after Restore().
-func (m *Manager) StartCompaction(ctx context.Context, config CompactionConfig) {
+func (m *Manager) StartCompaction(ctx context.Context, config CompactionConfig) error {
+	if err := config.Validate(); err != nil {
+		return err
+	}
+	// Delete receipts share the terminal-command retention window so a
+	// replayable delete outcome never outlives the commands it summarizes.
+	m.mu.Lock()
+	m.receiptTTL = config.CommandMaxAge
+	m.mu.Unlock()
 	go func() {
 		m.runCompaction(ctx, config)
 
@@ -40,6 +71,7 @@ func (m *Manager) StartCompaction(ctx context.Context, config CompactionConfig) 
 			}
 		}
 	}()
+	return nil
 }
 
 func (m *Manager) runCompaction(ctx context.Context, config CompactionConfig) {
@@ -69,13 +101,24 @@ func (m *Manager) runCompaction(ctx context.Context, config CompactionConfig) {
 	if err != nil {
 		m.logger.Error("purge deleted", "error", err)
 	} else {
-		totalDeleted += purge.Sessions + purge.Runtimes + purge.Workspaces
+		totalDeleted += purge.Rows
+	}
+
+	opCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
+	receipts, err := m.store.PruneDeleteReceipts(opCtx)
+	cancel()
+	if err != nil {
+		m.logger.Error("prune delete receipts", "error", err)
+	} else {
+		totalDeleted += receipts
 	}
 
 	if totalDeleted > 1000 {
 		opCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		if err := m.store.Vacuum(opCtx); err != nil {
 			m.logger.Error("vacuum", "error", err)
+		} else if m.vacuumHook != nil {
+			m.vacuumHook()
 		}
 		cancel()
 	}
@@ -87,6 +130,8 @@ func (m *Manager) runCompaction(ctx context.Context, config CompactionConfig) {
 			"purged_sessions", purge.Sessions,
 			"purged_runtimes", purge.Runtimes,
 			"purged_workspaces", purge.Workspaces,
+			"purged_rows", purge.Rows,
+			"pruned_receipts", receipts,
 			"total_deleted", totalDeleted,
 		)
 	}

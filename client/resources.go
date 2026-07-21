@@ -14,8 +14,8 @@ import (
 // doIdempotent executes an HTTP request carrying the given Idempotency-Key
 // header. It otherwise behaves exactly like do: body is JSON-encoded when
 // non-nil (setting Content-Type), out receives the decoded JSON response when
-// non-nil (nil discards the body, e.g. for 204 responses), and status codes
-// >= 400 are decoded into *APIError.
+// non-nil (nil discards the body, e.g. for 204 responses). Non-2xx status
+// codes are decoded into *APIError.
 //
 // do's pinned signature cannot attach per-request headers, so the idempotent
 // endpoints (prompt, cancel, close, delete session) route through this helper.
@@ -35,21 +35,21 @@ func (c *Client) doIdempotent(ctx context.Context, method, path string, body any
 	if err != nil {
 		return fmt.Errorf("client: build request: %w", err)
 	}
-	req.Header.Set("Idempotency-Key", key)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	for key, value := range c.headers {
 		req.Header.Set(key, value)
 	}
+	req.Header.Set("Idempotency-Key", key)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("client: do request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode/100 != 2 {
 		return decodeAPIError(resp)
 	}
 
@@ -223,6 +223,9 @@ func (c *Client) GetSession(ctx context.Context, id string) (Session, error) {
 // must retry a prompt after a lost response without risking a duplicate
 // command should use PromptWithKey with a stable key instead.
 func (c *Client) Prompt(ctx context.Context, sessionID, text string) (PromptResult, error) {
+	if err := requireID("sessionID", sessionID); err != nil {
+		return PromptResult{}, err
+	}
 	return c.PromptWithKey(ctx, sessionID, text, c.idempotencyKey())
 }
 

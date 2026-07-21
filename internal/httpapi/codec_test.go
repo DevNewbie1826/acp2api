@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,6 +43,43 @@ func TestDecodeJSON(t *testing.T) {
 				t.Fatalf("error = %#v, want code %q", apiError, test.wantCode)
 			}
 		})
+	}
+}
+
+func TestDecodeJSONRequestTooLarge(t *testing.T) {
+	t.Parallel()
+
+	// A known field with an overlong value forces the decoder to read past the
+	// byte limit, surfacing *http.MaxBytesError rather than an unknown-field
+	// rejection.
+	body := `{"name":"` + strings.Repeat("a", 100) + `"}`
+	request := httptest.NewRequest(http.MethodPost, "/", http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(strings.NewReader(body)), 32))
+	request.Header.Set("Content-Type", "application/json")
+	var payload struct {
+		Name string `json:"name"`
+	}
+	apiError := httpapi.DecodeJSON(request, &payload)
+	if apiError == nil || apiError.Status != http.StatusRequestEntityTooLarge || apiError.Code != "request_too_large" {
+		t.Fatalf("got %#v, want status=%d code=%q", apiError, http.StatusRequestEntityTooLarge, "request_too_large")
+	}
+}
+
+// TestDecodeJSONTrailingDataRequestTooLarge exercises the second Decode call:
+// a complete valid JSON object followed by more whitespace than the byte limit
+// allows. The first decode succeeds; the second hits *http.MaxBytesError and
+// must classify it as 413, not 400.
+func TestDecodeJSONTrailingDataRequestTooLarge(t *testing.T) {
+	t.Parallel()
+
+	body := `{"name":"x"}` + strings.Repeat(" ", 100)
+	request := httptest.NewRequest(http.MethodPost, "/", http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(strings.NewReader(body)), 32))
+	request.Header.Set("Content-Type", "application/json")
+	var payload struct {
+		Name string `json:"name"`
+	}
+	apiError := httpapi.DecodeJSON(request, &payload)
+	if apiError == nil || apiError.Status != http.StatusRequestEntityTooLarge || apiError.Code != "request_too_large" {
+		t.Fatalf("got %#v, want status=%d code=%q", apiError, http.StatusRequestEntityTooLarge, "request_too_large")
 	}
 }
 

@@ -3,7 +3,6 @@ package session
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 
 	"acp2api/internal/domain"
 )
@@ -11,9 +10,9 @@ import (
 type EventType string
 
 const (
-	EventSnapshot       EventType = "snapshot"
 	EventMessage        EventType = "message"
 	EventTool           EventType = "tool"
+	EventToolPatch      EventType = "tool_patch"
 	EventTurn           EventType = "turn"
 	EventRuntime        EventType = "runtime"
 	EventSessionDeleted EventType = "session.deleted"
@@ -53,9 +52,15 @@ type messagePayload struct {
 }
 
 type toolPayload struct {
-	ID     string `json:"id"`
-	Title  string `json:"title"`
-	Status string `json:"status"`
+	ID     string  `json:"id"`
+	Title  *string `json:"title"`
+	Status string  `json:"status"`
+}
+
+type toolPatchPayload struct {
+	ID     string  `json:"id"`
+	Title  *string `json:"title,omitempty"`
+	Status *string `json:"status,omitempty"`
 }
 
 type statusPayload struct {
@@ -78,18 +83,6 @@ func Apply(current Projection, event Event) (Projection, error) {
 	}
 
 	switch event.Type {
-	case EventSnapshot:
-		var snapshot Projection
-		if err := json.Unmarshal(event.Payload, &snapshot); err != nil {
-			return Projection{}, fmt.Errorf("decode snapshot: %w", err)
-		}
-		if snapshot.Revision != event.Revision {
-			return Projection{}, fmt.Errorf("%w: snapshot revision mismatch", domain.ErrConflict)
-		}
-		if snapshot.Tools == nil {
-			snapshot.Tools = map[string]Tool{}
-		}
-		return snapshot, nil
 	case EventMessage:
 		var payload messagePayload
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
@@ -107,20 +100,51 @@ func Apply(current Projection, event Event) (Projection, error) {
 		if payload.ID == "" || payload.Status == "" {
 			return Projection{}, fmt.Errorf("%w: tool id and status are required", domain.ErrConflict)
 		}
-		if existing, ok := current.Tools[payload.ID]; ok && payload.Title == "" {
-			payload.Title = existing.Title
+		title := ""
+		if payload.Title != nil {
+			title = *payload.Title
+		} else if existing, ok := current.Tools[payload.ID]; ok {
+			title = existing.Title
 		}
-		current.Tools[payload.ID] = Tool(payload)
+		current.Tools[payload.ID] = Tool{ID: payload.ID, Title: title, Status: payload.Status}
+	case EventToolPatch:
+		var payload toolPatchPayload
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			return Projection{}, fmt.Errorf("decode tool patch: %w", err)
+		}
+		if payload.ID == "" {
+			return Projection{}, fmt.Errorf("%w: tool patch id is required", domain.ErrConflict)
+		}
+		existing, ok := current.Tools[payload.ID]
+		if !ok {
+			return Projection{}, fmt.Errorf("%w: tool patch for unknown tool %q", domain.ErrNotFound, payload.ID)
+		}
+		if payload.Title != nil {
+			existing.Title = *payload.Title
+		}
+		if payload.Status != nil {
+			if *payload.Status == "" {
+				return Projection{}, fmt.Errorf("%w: tool status must not be empty", domain.ErrConflict)
+			}
+			existing.Status = *payload.Status
+		}
+		current.Tools[payload.ID] = existing
 	case EventTurn:
 		var payload statusPayload
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return Projection{}, fmt.Errorf("decode turn status: %w", err)
+		}
+		if payload.Status == "" {
+			return Projection{}, fmt.Errorf("%w: turn status is required", domain.ErrConflict)
 		}
 		current.Turn = payload.Status
 	case EventRuntime:
 		var payload statusPayload
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return Projection{}, fmt.Errorf("decode runtime status: %w", err)
+		}
+		if payload.Status == "" {
+			return Projection{}, fmt.Errorf("%w: runtime status is required", domain.ErrConflict)
 		}
 		current.Status = payload.Status
 	case EventSessionDeleted:
@@ -133,30 +157,12 @@ func Apply(current Projection, event Event) (Projection, error) {
 	return current, nil
 }
 
-func SnapshotEvent(revision uint64, projection Projection) (Event, error) {
-	projection.Revision = revision
-	payload, err := json.Marshal(projection)
-	if err != nil {
-		return Event{}, fmt.Errorf("marshal snapshot: %w", err)
-	}
-	return Event{Revision: revision, Type: EventSnapshot, Payload: payload}, nil
-}
-
 func EncodePayload(value any) (json.RawMessage, error) {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return nil, fmt.Errorf("marshal event payload: %w", err)
 	}
 	return payload, nil
-}
-
-func OrderedTools(projection Projection) []Tool {
-	tools := make([]Tool, 0, len(projection.Tools))
-	for _, tool := range projection.Tools {
-		tools = append(tools, tool)
-	}
-	sort.Slice(tools, func(left, right int) bool { return tools[left].ID < tools[right].ID })
-	return tools
 }
 
 func appendOrExtend(messages []Message, next Message) []Message {

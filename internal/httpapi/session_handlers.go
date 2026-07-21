@@ -56,18 +56,13 @@ func (s *Server) listSessions(writer http.ResponseWriter, request *http.Request)
 		WriteError(writer, apiError)
 		return
 	}
-	sessions, err := s.manager.ListSessions(request.Context(), filter)
+	snapshots, err := s.manager.ListSessionSnapshots(request.Context(), filter)
 	if err != nil {
 		s.writeBridgeError(writer, err)
 		return
 	}
-	response := make([]sessionDTO, 0, len(sessions))
-	for _, value := range sessions {
-		snapshot, err := s.manager.GetSession(request.Context(), value.ID())
-		if err != nil {
-			s.writeBridgeError(writer, err)
-			return
-		}
+	response := make([]sessionDTO, 0, len(snapshots))
+	for _, snapshot := range snapshots {
 		response = append(response, sessionResponse(snapshot))
 	}
 	WriteJSON(writer, http.StatusOK, map[string]any{"sessions": response})

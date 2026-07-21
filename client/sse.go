@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // StreamEvent is a single event delivered over the session SSE stream.
@@ -30,6 +31,11 @@ type StreamEvent struct {
 type EventStream struct {
 	resp   *http.Response
 	reader *bufio.Reader
+
+	// mu guards termErr. The context cancellation callback runs in its own
+	// goroutine, so terminal state must be synchronized.
+	mu      sync.Mutex
+	termErr error
 }
 
 // Events opens the SSE event stream for a session.
@@ -65,7 +71,7 @@ func (c *Client) Events(ctx context.Context, sessionID string, after uint64) (*E
 		return nil, fmt.Errorf("client: do request: %w", err)
 	}
 	if resp.StatusCode/100 != 2 {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		return nil, decodeAPIError(resp)
 	}
 
@@ -74,15 +80,46 @@ func (c *Client) Events(ctx context.Context, sessionID string, after uint64) (*E
 	return &EventStream{resp: resp, reader: bufio.NewReader(resp.Body)}, nil
 }
 
+// terminal returns the recorded terminal error, or nil if the stream is still
+// live.
+func (s *EventStream) terminal() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.termErr
+}
+
+// fail records the terminal stream error (first call wins) and returns it,
+// wrapping cause. It is safe for concurrent use.
+func (s *EventStream) fail(cause error) error {
+	err := fmt.Errorf("client: event stream: %w", cause)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.termErr == nil {
+		s.termErr = err
+	}
+	return s.termErr
+}
+
 // Next returns the next event from the stream. It returns io.EOF when the
 // stream ends cleanly (server closed the connection).
 //
 // Canceling ctx closes the underlying connection, which unblocks the pending
 // read and permanently terminates the stream; the context error is reported.
-// The context passed to Events governs the whole stream's lifetime the same
-// way.
+// Once terminated, every later Next returns that terminal error without
+// reading further. The context passed to Events governs the whole stream's
+// lifetime the same way.
 func (s *EventStream) Next(ctx context.Context) (StreamEvent, error) {
-	stop := context.AfterFunc(ctx, func() { _ = s.resp.Body.Close() })
+	if err := s.terminal(); err != nil {
+		return StreamEvent{}, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = s.resp.Body.Close()
+		return StreamEvent{}, s.fail(ctxErr)
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.fail(ctx.Err())
+		_ = s.resp.Body.Close()
+	})
 	defer stop()
 
 	var (
@@ -95,7 +132,7 @@ func (s *EventStream) Next(ctx context.Context) (StreamEvent, error) {
 		line, err := s.reader.ReadString('\n')
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return StreamEvent{}, fmt.Errorf("client: event stream: %w", ctxErr)
+				return StreamEvent{}, s.fail(ctxErr)
 			}
 			if errors.Is(err, io.EOF) {
 				if line == "" {
@@ -127,6 +164,10 @@ func (s *EventStream) Next(ctx context.Context) (StreamEvent, error) {
 					return StreamEvent{}, fmt.Errorf("client: decode session.update event: %w", err)
 				}
 				ev.Update = &upd
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				_ = s.resp.Body.Close()
+				return StreamEvent{}, s.fail(ctxErr)
 			}
 			return ev, nil
 		}

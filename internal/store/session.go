@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"acp2api/internal/domain"
 	"acp2api/internal/session"
@@ -29,23 +30,33 @@ func (s *Store) CreateSession(ctx context.Context, value domain.Session, project
 	if err != nil {
 		return fmt.Errorf("begin session creation: %w", err)
 	}
-	defer transaction.Rollback()
+	defer func() { _ = transaction.Rollback() }()
 
-	_, err = transaction.ExecContext(
+	result, err := transaction.ExecContext(
 		ctx, `
 INSERT INTO sessions (id, workspace_id, runtime_id, acp_session_id, state, revision, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+SELECT ?, w.id, r.id, ?, ?, ?, ?, ?
+FROM workspaces w, runtimes r
+WHERE w.id = ? AND w.deleted_at IS NULL
+  AND r.id = ? AND r.deleted_at IS NULL`,
 		value.ID().String(),
-		value.WorkspaceID().String(),
-		value.RuntimeID().String(),
 		value.ACPSessionID().String(),
 		value.Status().String(),
 		value.Revision(),
 		unixMillis(value.CreatedAt()),
 		unixMillis(value.UpdatedAt()),
+		value.WorkspaceID().String(),
+		value.RuntimeID().String(),
 	)
 	if err != nil {
 		return translateConstraint(err, "create session")
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("create session rows: %w", err)
+	}
+	if inserted == 0 {
+		return fmt.Errorf("%w: workspace or runtime for session %s", domain.ErrNotFound, value.ID())
 	}
 	_, err = transaction.ExecContext(
 		ctx, `
@@ -104,6 +115,32 @@ WHERE id = ? AND deleted_at IS NULL`,
 	return nil
 }
 
+// SetIdleIfActive atomically transitions a session from active to idle.
+// Returns domain.ErrConflict when the session is no longer active (e.g. closed
+// concurrently), letting the caller treat that as the expected lost race.
+func (s *Store) SetIdleIfActive(ctx context.Context, id domain.SessionID, updatedAt time.Time) error {
+	result, err := s.db.ExecContext(
+		ctx, `
+UPDATE sessions SET state = ?, updated_at = ?
+WHERE id = ? AND deleted_at IS NULL AND state = ?`,
+		domain.SessionStatusIdle.String(),
+		unixMillis(updatedAt),
+		id.String(),
+		domain.SessionStatusActive.String(),
+	)
+	if err != nil {
+		return fmt.Errorf("set session idle: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("set session idle rows: %w", err)
+	}
+	if changed == 0 {
+		return fmt.Errorf("%w: session %s is no longer active", domain.ErrConflict, id)
+	}
+	return nil
+}
+
 func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]domain.Session, error) {
 	var clauses []string
 	var arguments []any
@@ -123,7 +160,7 @@ FROM sessions WHERE ` + strings.Join(clauses, " AND ") + " ORDER BY created_at, 
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var sessions []domain.Session
 	for rows.Next() {

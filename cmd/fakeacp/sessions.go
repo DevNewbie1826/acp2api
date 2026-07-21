@@ -20,8 +20,14 @@ func (s *server) newSession(request request) {
 		return
 	}
 	s.mu.Lock()
-	s.nextID++
-	id := fmt.Sprintf("fake-%d-%d", os.Getpid(), s.nextID)
+	var id string
+	for {
+		s.nextID++
+		id = fmt.Sprintf("fake-%d-%d", os.Getpid(), s.nextID)
+		if _, exists := s.sessions[id]; !exists {
+			break
+		}
+	}
 	s.sessions[id] = &fakeSession{id: id, cwd: params.CWD}
 	s.mu.Unlock()
 	s.respond(request.ID, map[string]string{"sessionId": id})
@@ -62,6 +68,11 @@ func (s *server) loadSession(request request) {
 	}
 	s.mu.Lock()
 	session := s.sessions[params.SessionID]
+	if session != nil && session.deleted {
+		s.mu.Unlock()
+		s.respondError(request.ID, -32004, "session not found")
+		return
+	}
 	if session == nil {
 		session = &fakeSession{id: params.SessionID, cwd: params.CWD}
 		s.sessions[params.SessionID] = session
@@ -89,12 +100,13 @@ func (s *server) prompt(request request) {
 	if !s.decodeParams(request, &params) {
 		return
 	}
-	text := ""
+	var builder strings.Builder
 	for _, block := range params.Prompt {
 		if block.Type == "text" {
-			text += block.Text
+			builder.WriteString(block.Text)
 		}
 	}
+	text := builder.String()
 
 	s.mu.Lock()
 	session := s.sessions[params.SessionID]
@@ -179,7 +191,7 @@ func (s *server) cancel(request request) {
 }
 
 func (s *server) closeSession(request request) {
-	_, session, ok := s.sessionFromRequest(request)
+	session, ok := s.sessionFromRequest(request)
 	if !ok {
 		return
 	}
@@ -192,7 +204,7 @@ func (s *server) closeSession(request request) {
 }
 
 func (s *server) deleteSession(request request) {
-	_, session, ok := s.sessionFromRequest(request)
+	session, ok := s.sessionFromRequest(request)
 	if !ok {
 		return
 	}
@@ -205,21 +217,21 @@ func (s *server) deleteSession(request request) {
 	s.respond(request.ID, map[string]any{})
 }
 
-func (s *server) sessionFromRequest(request request) (string, *fakeSession, bool) {
+func (s *server) sessionFromRequest(request request) (*fakeSession, bool) {
 	var params struct {
 		SessionID string `json:"sessionId"`
 	}
 	if !s.decodeParams(request, &params) {
-		return "", nil, false
+		return nil, false
 	}
 	s.mu.Lock()
 	session := s.sessions[params.SessionID]
 	s.mu.Unlock()
 	if session == nil || session.deleted {
 		s.respondError(request.ID, -32004, "session not found")
-		return "", nil, false
+		return nil, false
 	}
-	return params.SessionID, session, true
+	return session, true
 }
 
 func (s *server) clearActive(session *fakeSession, active *activePrompt) {

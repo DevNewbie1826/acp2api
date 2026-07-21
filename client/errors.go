@@ -21,6 +21,9 @@ type APIError struct {
 
 // Error implements the error interface.
 func (e *APIError) Error() string {
+	if e == nil {
+		return "api error: <nil>"
+	}
 	if e.Code != "" {
 		return fmt.Sprintf("api error: status=%d code=%s message=%s", e.Status, e.Code, e.Message)
 	}
@@ -30,7 +33,7 @@ func (e *APIError) Error() string {
 // IsCode reports whether err is an *APIError carrying the given code.
 func IsCode(err error, code string) bool {
 	var apiErr *APIError
-	if errors.As(err, &apiErr) {
+	if errors.As(err, &apiErr) && apiErr != nil {
 		return apiErr.Code == code
 	}
 	return false

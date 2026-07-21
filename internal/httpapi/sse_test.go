@@ -2,7 +2,6 @@ package httpapi_test
 
 import (
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"acp2api/internal/httpapi"
@@ -21,10 +20,9 @@ func TestSSEWriterSendsValidFrame(t *testing.T) {
 		t.Fatalf("content type = %q", got)
 	}
 	body := recorder.Body.String()
-	for _, expected := range []string{"id: 7\n", "event: session.update\n", `data: {"text":"hello"}`, "\n\n"} {
-		if !strings.Contains(body, expected) {
-			t.Fatalf("body %q missing %q", body, expected)
-		}
+	expected := "id: 7\nevent: session.update\ndata: {\"text\":\"hello\"}\n\n"
+	if body != expected {
+		t.Fatalf("body = %q, want %q", body, expected)
 	}
 }
 

@@ -49,7 +49,10 @@ func (call *RequestCall) Await(ctx context.Context, destination any) error {
 		if result.err != nil {
 			return result.err
 		}
-		if destination == nil || len(result.result) == 0 || string(result.result) == "null" {
+		if len(result.result) == 0 {
+			return fmt.Errorf("%w: response missing result", ErrMalformed)
+		}
+		if destination == nil {
 			return nil
 		}
 		if err := json.Unmarshal(result.result, destination); err != nil {

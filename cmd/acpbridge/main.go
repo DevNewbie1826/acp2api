@@ -29,7 +29,7 @@ func main() {
 		logger.Error("open store", "error", err)
 		os.Exit(1)
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 
 	manager := bridge.NewManager(database, clock.RealClock{}, logger)
 	defer manager.Close()
@@ -42,12 +42,15 @@ func main() {
 
 	compactionCtx, cancelCompaction := context.WithCancel(context.Background())
 	defer cancelCompaction()
-	manager.StartCompaction(compactionCtx, bridge.CompactionConfig{
+	if err := manager.StartCompaction(compactionCtx, bridge.CompactionConfig{
 		Interval:      settings.CompactInterval,
 		EventRetain:   settings.EventRetain,
 		CommandMaxAge: settings.CommandMaxAge,
 		DeletedMaxAge: settings.DeletedMaxAge,
-	})
+	}); err != nil {
+		logger.Error("start compaction", "error", err)
+		os.Exit(1)
+	}
 
 	server := &http.Server{
 		Addr:              settings.ListenAddress,

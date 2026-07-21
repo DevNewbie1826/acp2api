@@ -54,5 +54,8 @@ func (m *Manager) ListWorkspaces(ctx context.Context) ([]domain.Workspace, error
 }
 
 func (m *Manager) DeleteWorkspace(ctx context.Context, id domain.WorkspaceID) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	return m.store.DeleteWorkspace(ctx, id)
 }

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"acp2api/internal/acp"
@@ -38,11 +39,7 @@ func (m *Manager) executePrompt(command domain.Command, call *acp.RequestCall) {
 	if _, appendErr := m.appendStatus(ctx, command.SessionID(), session.EventTurn, turnState); appendErr != nil {
 		m.logger.Error("record prompt completion", "command_id", command.ID(), "error", appendErr)
 	}
-	current, getErr := m.store.GetSession(ctx, command.SessionID())
-	if getErr == nil && current.Status() == domain.SessionStatusActive {
-		idle, idleErr := current.WithStatus(domain.SessionStatusIdle, m.clock.Now())
-		if idleErr == nil {
-			_ = m.store.UpdateSession(ctx, idle)
-		}
+	if err := m.store.SetIdleIfActive(ctx, command.SessionID(), m.clock.Now()); err != nil && !errors.Is(err, domain.ErrConflict) {
+		m.logger.Error("transition session to idle", "session_id", command.SessionID(), "error", err)
 	}
 }

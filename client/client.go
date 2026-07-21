@@ -86,8 +86,8 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 //
 // body is JSON-encoded when non-nil, in which case Content-Type is set to
 // application/json. out receives the decoded JSON response body when non-nil;
-// when nil the body is discarded (e.g. for 204 responses). Status codes >= 400
-// are decoded from the server error envelope into *APIError.
+// when nil the body is discarded (e.g. for 204 responses). Non-2xx status
+// codes are decoded from the server error envelope into *APIError.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any, out any) error {
 	endpoint := c.baseURL + "/" + strings.TrimPrefix(path, "/")
 	if len(query) > 0 {
@@ -118,9 +118,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if err != nil {
 		return fmt.Errorf("client: do request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= http.StatusBadRequest {
+	if resp.StatusCode/100 != 2 {
 		return decodeAPIError(resp)
 	}
 

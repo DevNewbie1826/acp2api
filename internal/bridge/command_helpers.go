@@ -11,6 +11,14 @@ import (
 )
 
 func (m *Manager) appendStatus(ctx context.Context, id domain.SessionID, kind session.EventType, status string) (session.Event, error) {
+	entry := m.acquireDeliveryLock(id)
+	defer m.releaseDeliveryLock(id, entry)
+	return m.appendStatusLocked(ctx, id, kind, status)
+}
+
+// appendStatusLocked appends a status event and publishes it. Callers MUST
+// hold the session delivery lock.
+func (m *Manager) appendStatusLocked(ctx context.Context, id domain.SessionID, kind session.EventType, status string) (session.Event, error) {
 	payload, err := session.EncodePayload(map[string]string{"status": status})
 	if err != nil {
 		return session.Event{}, err
@@ -72,9 +80,17 @@ func (m *Manager) succeedCommand(ctx context.Context, command domain.Command, st
 
 func (m *Manager) failCommand(_ context.Context, command domain.Command) {
 	updated, err := command.WithStatus(domain.CommandStatusFailed, m.clock.Now())
-	if err == nil {
-		durable, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err != nil {
+		return
+	}
+	durable, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.store.UpdateCommand(durable, updated, 502, nil); err != nil {
+		m.logger.Error("fail command transition", "command_id", command.ID(), "error", err)
+		recoveryCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = m.store.UpdateCommand(durable, updated, 502, nil)
+		if recoveryErr := m.store.MarkCommandRecoveryRequired(recoveryCtx, command.ID()); recoveryErr != nil {
+			m.logger.Error("mark failed command recovery required", "command_id", command.ID(), "error", recoveryErr)
+		}
 	}
 }

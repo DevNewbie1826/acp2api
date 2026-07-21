@@ -34,6 +34,18 @@ type Manager struct {
 	pending      map[domain.RuntimeID]map[domain.ACPSessionID][]json.RawMessage
 	pendingBytes map[domain.RuntimeID]int
 	pendingTotal int
+	deliveryMu   sync.Mutex
+	deliveryLocks map[domain.SessionID]*deliveryEntry
+	receiptTTL   time.Duration
+	vacuumHook   func() // test seam: called after successful vacuum
+}
+
+// deliveryEntry is a ref-counted per-session mutex that serializes durable
+// event appends and their hub publication. The entry is removed from the map
+// when the last holder releases it, preventing unbounded growth.
+type deliveryEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 type liveRuntime struct {
@@ -56,6 +68,8 @@ func NewManager(database *store.Store, source Clock, logger *slog.Logger) *Manag
 		recovering:   make(map[domain.SessionID]struct{}),
 		pending:      make(map[domain.RuntimeID]map[domain.ACPSessionID][]json.RawMessage),
 		pendingBytes: make(map[domain.RuntimeID]int),
+		deliveryLocks: make(map[domain.SessionID]*deliveryEntry),
+		receiptTTL:   24 * time.Hour,
 	}
 }
 

@@ -64,6 +64,25 @@ func (h *Hub) Publish(id domain.SessionID, event session.Event) {
 	}
 }
 
+// PublishTerminal delivers a terminal event and atomically closes every
+// subscriber channel for the session, releasing their capacity. Used for
+// session deletion so connected SSE streams receive EOF instead of holding
+// a dead subscription indefinitely.
+func (h *Hub) PublishTerminal(id domain.SessionID, event session.Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for channel := range h.subscribers[id] {
+		select {
+		case channel <- event:
+		default:
+		}
+		close(channel)
+		delete(h.subscribers[id], channel)
+		h.subscriberCount--
+	}
+	delete(h.subscribers, id)
+}
+
 func (h *Hub) unsubscribe(id domain.SessionID, channel chan session.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

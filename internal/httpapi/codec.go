@@ -22,9 +22,17 @@ func DecodeJSON(request *http.Request, destination any) *Error {
 	decoder := json.NewDecoder(request.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return RequestTooLarge(maxBytesErr.Limit)
+		}
 		return BadRequest("request body must be one valid JSON object")
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return RequestTooLarge(maxBytesErr.Limit)
+		}
 		return BadRequest("request body must contain one JSON object")
 	}
 	return nil

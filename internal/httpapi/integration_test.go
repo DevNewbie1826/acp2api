@@ -66,7 +66,11 @@ func TestPromptAPIStreamsDurableEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get session: %v", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		t.Fatalf("get session status = %d, body = %s", response.StatusCode, body)
+	}
 	var snapshot map[string]any
 	if err := json.NewDecoder(response.Body).Decode(&snapshot); err != nil {
 		t.Fatalf("decode snapshot: %v", err)
@@ -112,7 +116,7 @@ func postJSON(t *testing.T, url string, value any, idempotencyKey string) map[st
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusAccepted {
 		body, _ := io.ReadAll(response.Body)
 		t.Fatalf("status = %d, body = %s", response.StatusCode, body)

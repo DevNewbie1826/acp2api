@@ -83,11 +83,23 @@ CREATE TABLE IF NOT EXISTS tombstones (
   delete_command_id TEXT,
   deleted_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS delete_receipts (
+  session_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  response_status INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY(session_id, idempotency_key)
+);
 `
 
 type Store struct {
 	db    *sql.DB
 	clock clock.Clock
+	// testReplayHook, when set, runs inside EventsAfter after the liveness
+	// preflight and before the replay transaction. Tests use it to force the
+	// hard-delete-during-replay window deterministically.
+	testReplayHook func()
 }
 
 func Open(ctx context.Context, path string, source clock.Clock) (*Store, error) {

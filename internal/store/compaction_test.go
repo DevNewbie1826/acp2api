@@ -13,8 +13,6 @@ import (
 	"acp2api/internal/store"
 )
 
-func repeat(s string, n int) string { return strings.Repeat(s, n) }
-
 func TestHardDeleteSessionRemovesAllChildren(t *testing.T) {
 	t.Parallel()
 
@@ -22,11 +20,11 @@ func TestHardDeleteSessionRemovesAllChildren(t *testing.T) {
 	ctx := context.Background()
 
 	for i := range 5 {
-		if _, _, err := database.AppendEvent(ctx, seed.session.ID(), session.EventTurn, raw(t, map[string]any{"n": i})); err != nil {
+		if _, _, err := database.AppendEvent(ctx, seed.session.ID(), session.EventTurn, raw(t, map[string]any{"status": "running", "n": i})); err != nil {
 			t.Fatalf("append event %d: %v", i, err)
 		}
 	}
-	cmd := command(t, "cmd_"+repeat("a", 32), seed.session.ID(), "key-1", "hash-1")
+	cmd := command(t, "cmd_"+strings.Repeat("a", 32), seed.session.ID(), "key-1", "hash-1")
 	if _, err := database.BeginCommand(ctx, cmd); err != nil {
 		t.Fatalf("begin command: %v", err)
 	}
@@ -53,7 +51,7 @@ func TestCompactEventsKeepsRecentWindow(t *testing.T) {
 	ctx := context.Background()
 
 	for i := range 10 {
-		if _, _, err := database.AppendEvent(ctx, seed.session.ID(), session.EventTurn, raw(t, map[string]any{"n": i})); err != nil {
+		if _, _, err := database.AppendEvent(ctx, seed.session.ID(), session.EventTurn, raw(t, map[string]any{"status": "running", "n": i})); err != nil {
 			t.Fatalf("append event %d: %v", i, err)
 		}
 	}
@@ -66,6 +64,8 @@ func TestCompactEventsKeepsRecentWindow(t *testing.T) {
 		t.Errorf("deleted = %d, want 7", deleted)
 	}
 
+	// Cursor at the last compacted revision replays the retained window
+	// contiguously and must NOT be flagged truncated.
 	events, truncated, err := database.EventsAfter(ctx, seed.session.ID(), 7)
 	if err != nil {
 		t.Fatalf("events after: %v", err)
@@ -78,13 +78,45 @@ func TestCompactEventsKeepsRecentWindow(t *testing.T) {
 	}
 }
 
+// TestEventsAfterFlagsStaleCursorAfterCompaction pins the cross-boundary replay
+// fix: a cursor below the retained window (e.g. 0, the SSE reconnect cursor)
+// must be reported truncated so the consumer falls back to a snapshot instead of
+// silently applying a discontinuous event stream.
+func TestEventsAfterFlagsStaleCursorAfterCompaction(t *testing.T) {
+	t.Parallel()
+
+	database, seed := seededStore(t)
+	ctx := context.Background()
+
+	for i := range 10 {
+		if _, _, err := database.AppendEvent(ctx, seed.session.ID(), session.EventTurn, raw(t, map[string]any{"status": "running", "n": i})); err != nil {
+			t.Fatalf("append event %d: %v", i, err)
+		}
+	}
+	if _, err := database.CompactEvents(ctx, 3); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	// Cursor 0 skips revisions 1-7; the first retained event is revision 8.
+	events, truncated, err := database.EventsAfter(ctx, seed.session.ID(), 0)
+	if err != nil {
+		t.Fatalf("events after cursor 0: %v", err)
+	}
+	if !truncated {
+		t.Error("stale cursor 0 must be flagged truncated after compaction")
+	}
+	if len(events) != 0 {
+		t.Errorf("truncated replay should return no events, got %d", len(events))
+	}
+}
+
 func TestPruneCommandsRemovesOldTerminal(t *testing.T) {
 	t.Parallel()
 
 	database, seed := seededStore(t)
 	ctx := context.Background()
 
-	cmd := command(t, "cmd_"+repeat("b", 32), seed.session.ID(), "key-2", "hash-2")
+	cmd := command(t, "cmd_"+strings.Repeat("b", 32), seed.session.ID(), "key-2", "hash-2")
 	if _, err := database.BeginCommand(ctx, cmd); err != nil {
 		t.Fatalf("begin command: %v", err)
 	}
@@ -147,5 +179,81 @@ func TestPurgeDeletedRemovesSoftDeletedEntities(t *testing.T) {
 	}
 	if result.Runtimes != 1 {
 		t.Errorf("runtimes purged = %d, want 1", result.Runtimes)
+	}
+}
+
+// TestPurgeDeletedCascadesSoftDeletedSession exercises the session-selection and
+// child-cascade path of PurgeDeleted, which the entity test above never covers.
+func TestPurgeDeletedCascadesSoftDeletedSession(t *testing.T) {
+	t.Parallel()
+
+	database, seed := seededStore(t)
+	ctx := context.Background()
+
+	if _, _, err := database.AppendEvent(ctx, seed.session.ID(), session.EventTurn, raw(t, map[string]any{"status": "running"})); err != nil {
+		t.Fatalf("append event: %v", err)
+	}
+	cmd := command(t, "cmd_"+strings.Repeat("c", 32), seed.session.ID(), "key-3", "hash-3")
+	if _, err := database.BeginCommand(ctx, cmd); err != nil {
+		t.Fatalf("begin command: %v", err)
+	}
+	commandID := cmd.ID()
+	if _, err := database.TombstoneSession(ctx, seed.session.ID(), &commandID); err != nil {
+		t.Fatalf("tombstone session: %v", err)
+	}
+
+	result, err := database.PurgeDeleted(ctx, -time.Second)
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if result.Sessions != 1 {
+		t.Errorf("sessions purged = %d, want 1", result.Sessions)
+	}
+	// events(2: running + session.deleted) + projection(1) + command(1) +
+	// tombstone(1) + session(1)
+	if result.Rows != 6 {
+		t.Errorf("rows purged = %d, want 6", result.Rows)
+	}
+	if _, err := database.GetSession(ctx, seed.session.ID()); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("session after purge = %v, want not found", err)
+	}
+	if _, err := database.GetCommand(ctx, commandID); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("command after purge = %v, want not found", err)
+	}
+}
+
+// TestPurgeDeletedRowsCrossVacuumGate proves the aggregate Rows accounting counts
+// child events, so a single purged session with a large event cascade crosses the
+// 1000-row vacuum threshold that the old per-entity count missed.
+func TestPurgeDeletedRowsCrossVacuumGate(t *testing.T) {
+	t.Parallel()
+
+	database, seed := seededStore(t)
+	ctx := context.Background()
+
+	const eventCount = 1001
+	for i := range eventCount {
+		if _, _, err := database.AppendEvent(ctx, seed.session.ID(), session.EventTurn, raw(t, map[string]any{"status": "running", "n": i})); err != nil {
+			t.Fatalf("append event %d: %v", i, err)
+		}
+	}
+	deleteCmd := command(t, "cmd_"+strings.Repeat("e", 32), seed.session.ID(), "key-5", "hash-5")
+	if _, err := database.BeginCommand(ctx, deleteCmd); err != nil {
+		t.Fatalf("begin command: %v", err)
+	}
+	commandID := deleteCmd.ID()
+	if _, err := database.TombstoneSession(ctx, seed.session.ID(), &commandID); err != nil {
+		t.Fatalf("tombstone session: %v", err)
+	}
+
+	result, err := database.PurgeDeleted(ctx, -time.Second)
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if result.Sessions != 1 {
+		t.Fatalf("sessions purged = %d, want 1", result.Sessions)
+	}
+	if result.Rows <= 1000 {
+		t.Errorf("rows purged = %d, want > 1000 to cross the vacuum gate", result.Rows)
 	}
 }

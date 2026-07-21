@@ -39,7 +39,7 @@ FROM workspaces WHERE deleted_at IS NULL ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list workspaces: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var workspaces []domain.Workspace
 	for rows.Next() {
@@ -60,7 +60,7 @@ func (s *Store) DeleteWorkspace(ctx context.Context, id domain.WorkspaceID) erro
 	if err != nil {
 		return fmt.Errorf("begin workspace deletion: %w", err)
 	}
-	defer transaction.Rollback()
+	defer func() { _ = transaction.Rollback() }()
 
 	var activeSessions int
 	if err := transaction.QueryRowContext(ctx, `

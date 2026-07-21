@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 )
 
@@ -48,4 +49,12 @@ func Unsupported(message string) *Error {
 
 func MissingIdempotencyKey() *Error {
 	return &Error{Status: http.StatusPreconditionRequired, Code: "idempotency_key_required", Message: "Idempotency-Key header is required"}
+}
+
+func RequestTooLarge(limit int64) *Error {
+	return &Error{
+		Status:  http.StatusRequestEntityTooLarge,
+		Code:    "request_too_large",
+		Message: fmt.Sprintf("request body exceeds %d bytes", limit),
+	}
 }

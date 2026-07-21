@@ -18,6 +18,8 @@ type Capabilities struct {
 	LoadSession bool `json:"loadSession"`
 	List        bool `json:"list"`
 	Resume      bool `json:"resume"`
+	Close       bool `json:"close"`
+	Delete      bool `json:"delete"`
 }
 
 // Runtime is a managed agent process and its current state.

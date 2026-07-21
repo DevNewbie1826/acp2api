@@ -9,11 +9,7 @@ import (
 )
 
 func (m *Manager) GetSession(ctx context.Context, id domain.SessionID) (Snapshot, error) {
-	value, err := m.store.GetSession(ctx, id)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	projection, err := m.store.Projection(ctx, id)
+	value, projection, err := m.store.GetSessionSnapshot(ctx, id)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -30,4 +26,18 @@ func (m *Manager) EventsAfter(ctx context.Context, id domain.SessionID, revision
 
 func (m *Manager) Subscribe(id domain.SessionID) (<-chan session.Event, func(), error) {
 	return m.hub.Subscribe(id)
+}
+
+// ListSessionSnapshots returns live sessions matching filter together with
+// their projections in a single store read.
+func (m *Manager) ListSessionSnapshots(ctx context.Context, filter store.SessionFilter) ([]Snapshot, error) {
+	values, err := m.store.ListSessionSnapshots(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	snapshots := make([]Snapshot, len(values))
+	for index, value := range values {
+		snapshots[index] = Snapshot{Session: value.Session, Projection: value.Projection}
+	}
+	return snapshots, nil
 }

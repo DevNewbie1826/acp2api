@@ -54,9 +54,14 @@ func (m *Manager) CreateSession(ctx context.Context, input CreateSession) (domai
 	}
 	projection := session.EmptyProjection()
 	projection.Status = domain.SessionStatusIdle.String()
+	// Acquire the delivery lock BEFORE the store makes the ACP→session mapping
+	// visible, so any buffered updates flushed below (or concurrent direct
+	// deliveries) cannot publish a newer event before the mapping is committed.
+	entry := m.acquireDeliveryLock(id)
+	defer m.releaseDeliveryLock(id, entry)
 	if err := m.store.CreateSession(ctx, value, projection); err != nil {
 		return domain.Session{}, err
 	}
-	m.flushPendingUpdates(runtime.value.ID(), value)
+	m.flushPendingUpdatesLocked(runtime, value)
 	return value, nil
 }

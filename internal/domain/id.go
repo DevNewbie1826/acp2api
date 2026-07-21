@@ -110,7 +110,7 @@ func validatePrefixedID(raw, prefix string) error {
 		return invalid("identifier", raw, "must have the expected prefix and token length", ErrInvalidID)
 	}
 	for _, character := range raw[len(prefix):] {
-		if !(character >= '0' && character <= '9') && !(character >= 'a' && character <= 'f') {
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
 			return invalid("identifier", raw, "token must be lowercase hexadecimal", ErrInvalidID)
 		}
 	}

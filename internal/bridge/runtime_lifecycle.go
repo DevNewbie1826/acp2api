@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"acp2api/internal/acp"
 	"acp2api/internal/domain"
@@ -40,11 +41,18 @@ func (m *Manager) RestartRuntime(ctx context.Context, id domain.RuntimeID) (doma
 	if err != nil {
 		failed, updateErr := next.WithStatus(domain.RuntimeStatusFailed, m.clock.Now())
 		if updateErr == nil {
-			_ = m.store.UpdateRuntime(ctx, failed)
+			durable, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if persistErr := m.store.UpdateRuntime(durable, failed); persistErr != nil {
+				m.logger.Error("persist failed runtime", "runtime_id", id, "error", persistErr)
+				return domain.Runtime{}, err
+			}
 			m.replaceRuntime(id, &liveRuntime{value: failed})
 		}
-		m.markRuntimeSessionsUnavailable(ctx, id)
-		m.publishRuntimeStatus(ctx, id, "runtime_failed")
+		recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		m.markRuntimeSessionsUnavailable(recoveryCtx, id)
+		m.publishRuntimeStatus(recoveryCtx, id, "runtime_failed")
+		recoveryCancel()
 		return domain.Runtime{}, err
 	}
 	m.recoverRuntimeSessions(ctx, started)
@@ -98,6 +106,9 @@ func (m *Manager) DeleteRuntime(ctx context.Context, id domain.RuntimeID) error 
 }
 
 func (m *Manager) cancelRuntimeSessions(ctx context.Context, runtime *liveRuntime) {
+	if runtime.client == nil {
+		return
+	}
 	runtimeID := runtime.value.ID()
 	sessions, err := m.store.ListSessions(ctx, store.SessionFilter{RuntimeID: &runtimeID})
 	if err != nil {
