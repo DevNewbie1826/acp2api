@@ -40,6 +40,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	compactionCtx, cancelCompaction := context.WithCancel(context.Background())
+	defer cancelCompaction()
+	manager.StartCompaction(compactionCtx, bridge.CompactionConfig{
+		Interval:      settings.CompactInterval,
+		EventRetain:   settings.EventRetain,
+		CommandMaxAge: settings.CommandMaxAge,
+		DeletedMaxAge: settings.DeletedMaxAge,
+	})
+
 	server := &http.Server{
 		Addr:              settings.ListenAddress,
 		Handler:           httpapi.NewServer(manager, logger).Handler(),

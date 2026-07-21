@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -219,13 +220,17 @@ func (m *Manager) DeleteSession(ctx context.Context, id domain.SessionID, idempo
 	}
 	durable, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	event, err := m.store.TombstoneSession(durable, id, &commandID)
-	if err != nil {
-		m.markUnavailable(durable, value)
-		_, _ = m.appendStatus(durable, id, session.EventRuntime, "reconciliation_required")
-		m.failCommand(durable, command)
-		return err
+	// Publish deletion event to SSE subscribers BEFORE removing data
+	deletedEvent := session.Event{
+		Revision: value.Revision() + 1,
+		Type:     session.EventSessionDeleted,
+		Payload:  json.RawMessage(`{}`),
 	}
-	m.hub.Publish(id, event)
+	m.hub.Publish(id, deletedEvent)
+	// Hard-delete session and all children
+	if _, err := m.store.HardDeleteSession(durable, id); err != nil {
+		m.logger.Error("hard delete session after ACP deletion", "session_id", id, "error", err)
+		return fmt.Errorf("delete session data: %w", err)
+	}
 	return nil
 }
