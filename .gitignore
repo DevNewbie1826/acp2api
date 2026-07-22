@@ -1,4 +1,5 @@
-# Keep .omo plan artifacts tracked.
+# Harness runtime artifacts (tasks, logs, evidence)
+.omo/
 
 # Go
 bin/
